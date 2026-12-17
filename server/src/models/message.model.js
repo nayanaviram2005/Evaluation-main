@@ -12,21 +12,35 @@ const attachmentSchema = new Schema(
 	{ _id: false }
 );
 
+// One reaction per person per message (see messageActions.setReaction)
+const reactionSchema = new Schema({ user: { type: Schema.Types.ObjectId, ref: 'User', required: true }, emoji: { type: String, required: true, maxlength: 16 } }, { _id: false });
+
 const messageSchema = new Schema(
 	{
 		chat: { type: Schema.Types.ObjectId, ref: 'Chat', required: true },
 		sender: { type: Schema.Types.ObjectId, ref: 'User', required: true },
 		content: { type: String, trim: true, maxlength: 4000, default: '' },
 		attachments: { type: [attachmentSchema], default: [] },
-		// Extension point: new kinds of message (reply, system notice, ...) get a new type
+		// Extension point: new kinds of message (system notice, ...) get a new type
 		type: { type: String, enum: ['text'], default: 'text' },
 		// sent -> delivered (receiver's app has it) -> read (receiver opened the chat)
 		status: { type: String, enum: ['sent', 'delivered', 'read'], default: 'sent' },
+		// Reply: the message this one answers (always in the same chat, checked in createMessage)
+		replyTo: { type: Schema.Types.ObjectId, ref: 'Message', default: null },
+		reactions: { type: [reactionSchema], default: [] },
+		editedAt: { type: Date, default: null },
+		// "Delete for everyone": the row stays (replies and the chat history still point at it) but its content is gone
+		deletedAt: { type: Date, default: null },
+		// "Delete for me": hidden for these people only
+		deletedFor: { type: [Schema.Types.ObjectId], default: [] },
+		starredBy: { type: [Schema.Types.ObjectId], default: [] },
+		forwarded: { type: Boolean, default: false },
 	},
 	{ timestamps: true }
 );
 
 messageSchema.index({ chat: 1, createdAt: -1 });
 messageSchema.index({ chat: 1, sender: 1, status: 1 });
+messageSchema.index({ starredBy: 1, createdAt: -1 });
 
 module.exports = model('Message', messageSchema);

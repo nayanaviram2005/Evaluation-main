@@ -16,15 +16,18 @@ const partnerIdsOf = async (userId) => {
 
 /**
  * Socket events (client -> server)
- *   newMessage { chatId, message, _id }     send a text message; `_id` is made up by the sender's app
+ *   newMessage { chatId, message, _id, replyTo? }   send a text message; `_id` is made up by the sender's app
  *   message_delivered { chatId, messageIds }  my app has these messages
  *   messages_read { chatId, messageIds }      I'm looking at these messages
  *   typing { chatId } / stopTyping { chatId }
  * Socket events (server -> client)
  *   messageSent, newMessageReceived           a message (to the sender's apps / the receiver's apps)
+ *   messageUpdated message DTO                edited / deleted for everyone / reactions changed (everyone in the chat), starred (only me)
+ *   messageRemoved { chatId, messageId }      deleted for me (only my apps)
  *   messages_status { chatId, messageIds, status }   ticks changed (to the sender's apps)
  *   typing / stopTyping { chatId, senderId }
- *   isOnline { userId, online }, onlineUsers [ids]
+ *   isOnline { userId, online, lastSeenAt? }, onlineUsers [ids]
+ *   userUpdated { _id, name, about, avatarUrl }       someone I chat with (or I, on another app) changed their profile
  */
 const setupSocket = (httpServer) => {
 	const io = new Server(httpServer, {
@@ -58,11 +61,12 @@ const setupSocket = (httpServer) => {
 				const chat = await findChatFor(payload.chatId, me);
 				if (!chat) return reply({ ok: false, error: 'Chat not found' });
 				// The receiver comes from the chat, never from the client
-				await createMessage({ chat, senderId: me, id: payload._id, content });
+				await createMessage({ chat, senderId: me, id: payload._id, content, replyTo: payload.replyTo || null });
 				reply({ ok: true });
 			} catch (err) {
 				console.error('[socket] newMessage failed:', err.message);
-				reply({ ok: false, error: 'Could not send the message' });
+				// HttpError messages are written for people ("reply not found"); anything else stays vague
+					reply({ ok: false, error: err.status && err.status < 500 ? err.message : 'Could not send the message' });
 			}
 		});
 

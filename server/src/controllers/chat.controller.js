@@ -59,6 +59,7 @@ const listChats = asyncHandler(async (req, res) => {
 					_id: '$chat',
 					content: { $first: '$content' },
 					hasAttachments: { $first: { $gt: [{ $size: { $ifNull: ['$attachments', []] } }, 0] } },
+						deleted: { $first: { $ne: [{ $ifNull: ['$deletedAt', null] }, null] } },
 					messageId: { $first: '$_id' },
 				senderId: { $first: '$sender' },
 					status: { $first: '$status' },
@@ -67,7 +68,7 @@ const listChats = asyncHandler(async (req, res) => {
 			},
 		]),
 		Message.aggregate([
-			{ $match: { chat: { $in: chatIds }, sender: { $ne: me }, status: { $ne: 'read' } } },
+			{ $match: { chat: { $in: chatIds }, sender: { $ne: me }, status: { $ne: 'read' }, deletedAt: null, deletedFor: { $ne: me } } },
 			{ $group: { _id: '$chat', count: { $sum: 1 } } },
 		]),
 	]);
@@ -80,7 +81,7 @@ const listChats = asyncHandler(async (req, res) => {
 			const last = latestBy.get(String(chat._id));
 			return withPartner(chat, me, {
 				lastMessage: last
-					? { _id: String(last.messageId), content: last.content, hasAttachments: last.hasAttachments, senderId: String(last.senderId), status: last.status, createdAt: last.createdAt }
+					? { _id: String(last.messageId), content: last.content, hasAttachments: last.hasAttachments, deleted: last.deleted, senderId: String(last.senderId), status: last.status, createdAt: last.createdAt }
 					: null,
 				unreadCount: unreadBy.get(String(chat._id)) || 0,
 			});
