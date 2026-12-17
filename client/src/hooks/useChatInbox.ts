@@ -3,9 +3,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { ChatSummary, Message, MessageStatus } from '~/types';
+import type { ChatSummary, Message, MessageStatus, User } from '~/types';
 
 export const INBOX_KEY = ['chats'];
+export const fetchChats = async () => (await api.get('/chats')).data.chats as ChatSummary[];
 
 const byLatest = (a: ChatSummary, b: ChatSummary) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime();
 const isVisible = () => document.visibilityState === 'visible';
@@ -16,7 +17,7 @@ const isVisible = () => document.visibilityState === 'visible';
  * its chat is open on screen right now.
  */
 export const useChatInbox = (openChatId?: string) => {
-	const { user } = useAuth();
+	const { user, updateUser } = useAuth();
 	const { socket } = useSocket();
 	const queryClient = useQueryClient();
 	const openRef = useRef(openChatId);
@@ -24,7 +25,7 @@ export const useChatInbox = (openChatId?: string) => {
 
 	const query = useQuery({
 		queryKey: INBOX_KEY,
-		queryFn: async () => (await api.get('/chats')).data.chats as ChatSummary[],
+		queryFn: fetchChats,
 		enabled: !!user,
 		refetchOnWindowFocus: false,
 	});
@@ -54,7 +55,7 @@ export const useChatInbox = (openChatId?: string) => {
 							: {
 									...c,
 									lastActivityAt: msg.createdAt,
-									lastMessage: { _id: msg._id, content: msg.content, hasAttachments: !!msg.attachments?.length, senderId: msg.sender, status: msg.status, createdAt: msg.createdAt },
+									lastMessage: { _id: msg._id, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted, senderId: msg.sender, status: msg.status, createdAt: msg.createdAt },
 									unreadCount: mine || looking ? c.unreadCount : (c.unreadCount || 0) + 1,
 								}
 					)
@@ -78,6 +79,29 @@ export const useChatInbox = (openChatId?: string) => {
 			chats.map((c) => (c._id === chatId && c.lastMessage?._id && messageIds.includes(c.lastMessage._id) ? { ...c, lastMessage: { ...c.lastMessage, status } } : c))
 		)
 	);
+
+	// the last message was edited or deleted for everyone: the preview follows
+	useSocketEvent<Message>('messageUpdated', (msg) =>
+		update((chats) =>
+			chats.map((c) =>
+				c._id === msg.chat && c.lastMessage?._id === msg._id
+					? { ...c, lastMessage: { ...c.lastMessage, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted } }
+					: c
+			)
+		)
+	);
+
+	// a message was deleted for me: the last message of that chat may now be a different one
+	useSocketEvent<{ chatId: string; messageId: string }>('messageRemoved', ({ chatId, messageId }) => {
+		const chat = queryClient.getQueryData<ChatSummary[]>(INBOX_KEY)?.find((c) => c._id === chatId);
+		if (chat?.lastMessage?._id === messageId) queryClient.invalidateQueries({ queryKey: INBOX_KEY });
+	});
+
+	// someone changed their name / about / picture (or I did, on another of my apps)
+	useSocketEvent<Pick<User, '_id' | 'name' | 'about' | 'avatarUrl'>>('userUpdated', (profile) => {
+		if (profile._id === user?._id) updateUser(profile);
+		update((chats) => chats.map((c) => (c.partner?._id === profile._id ? { ...c, partner: { ...c.partner, ...profile } } : c)));
+	});
 
 	// the chat on screen has no unread messages
 	useEffect(() => {

@@ -10,6 +10,8 @@ interface AuthValue {
 	login: (email: string, password: string) => Promise<void>;
 	register: (name: string, email: string, password: string) => Promise<void>;
 	logout: () => void;
+	/** Merges changes into my own profile (after I edit it, or when another of my apps does) */
+	updateUser: (changes: Partial<User>) => void;
 }
 
 const AuthContext = createContext<AuthValue | null>(null);
@@ -33,6 +35,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 		queryClient.clear();
 	}, [queryClient]);
 
+	const updateUser = useCallback((changes: Partial<User>) => setUser((prev) => (prev ? { ...prev, ...changes } : prev)), []);
+
 	// Who am I? (when the app opens with a saved login)
 	useEffect(() => {
 		if (!getToken()) return;
@@ -49,6 +53,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 			token,
 			loading,
 			logout,
+			updateUser,
 			login: async (email, password) => {
 				const { data } = await api.post('/auth/login', { email, password });
 				start(data.token, data.user);
@@ -58,7 +63,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 				start(data.token, data.user);
 			},
 		}),
-		[user, token, loading, logout, start]
+		[user, token, loading, logout, updateUser, start]
 	);
 
 	return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

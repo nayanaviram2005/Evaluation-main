@@ -36,3 +36,11 @@ export const initials = (name = '') =>
 		.slice(0, 2)
 		.map((w) => w[0]!.toUpperCase())
 		.join('') || '?';
+
+/** "last seen today at 14:05": the same wording as the chat list (today / yesterday / weekday / date) */
+export const formatLastSeen = (date?: string | Date | null) => {
+	if (!date) return '';
+	const d = new Date(date);
+	const day = formatListTime(d);
+	return day === formatClock(d) ? `last seen today at ${formatClock(d)}` : `last seen ${day === 'Yesterday' ? 'yesterday' : day} at ${formatClock(d)}`;
+};

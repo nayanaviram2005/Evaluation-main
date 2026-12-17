@@ -1,22 +1,26 @@
-import { Check, CheckCheck, Clock, LoaderCircle } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowDown, CornerUpLeft, Loader2, LoaderCircle, Pencil, Search, Smile, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MdArrowBack, MdAttachFile, MdDelete, MdFileCopy, MdImage, MdMic, MdPause, MdSend, MdVideocam } from 'react-icons/md';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Button } from '~/components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '~/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '~/components/ui/dropdown-menu';
 import { Skeleton } from '~/components/ui/skeleton';
 import { ChatComposer, composerActionClass, composerIconClass } from '~/components/chat-composer';
-import LinkifiedText from '~/components/LinkifiedText';
+import { ChatSearchBar } from '~/components/ChatSearchBar';
+import { ConfirmDialog } from '~/components/ConfirmDialog';
+import { EmojiPicker } from '~/components/EmojiPicker';
+import { ForwardDialog } from '~/components/ForwardDialog';
+import { ImagePreviewDialog } from '~/components/ImagePreviewDialog';
+import { MessageBubble, type BubbleActions } from '~/components/MessageBubble';
 import RenderAttachment from '~/components/RenderAttachment';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket } from '~/context/SocketContext';
 import { useConversation } from '~/hooks/useConversation';
 import { fileUrl } from '~/lib/api';
-import type { ChatSummary } from '~/types';
-import { fileFormat } from '~/utils/files';
-import { formatClock } from '~/utils/format';
+import type { ChatSummary, Message } from '~/types';
+import { formatLastSeen } from '~/utils/format';
 
 const MAX_STAGED = 5;
 const personPic = '/assets/person.jpg';
@@ -25,8 +29,30 @@ const personPic = '/assets/person.jpg';
 export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const navigate = useNavigate();
 	const { user } = useAuth();
-	const { onlineUsers } = useSocket();
-	const { messages, uploads, loading, error, partnerTyping, send, sendFiles, retry, notifyTyping } = useConversation(chat._id);
+	const { onlineUsers, lastSeen } = useSocket();
+	const [searchParams, setSearchParams] = useSearchParams();
+	const {
+		messages,
+		uploads,
+		loading,
+		error,
+		partnerTyping,
+		hasMore,
+		hasNewer,
+		loadingOlder,
+		send,
+		sendFiles,
+		retry,
+		notifyTyping,
+		loadOlder,
+		loadNewer,
+		showLatest,
+		ensureLoaded,
+		editMessage,
+		deleteMessage,
+		react,
+		star,
+	} = useConversation(chat._id);
 	const bottomRef = useRef<HTMLDivElement>(null);
 	const stickToBottom = useRef(true);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
@@ -36,14 +62,111 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const [newMessage, setNewMessage] = useState('');
 	const partner = chat.partner;
 	const online = !!partner && (onlineUsers.has(partner._id) || !!partner.online);
+	const seenAt = partner ? lastSeen[partner._id] ?? partner.lastSeenAt : null;
 
-	// Follow new messages, unless the reader scrolled up (their own messages always scroll down)
+	// What the composer is doing besides writing a new message: answering one, or editing one of mine
+	const [replyTo, setReplyTo] = useState<Message | null>(null);
+	const [editing, setEditing] = useState<Message | null>(null);
+	const [deleting, setDeleting] = useState<{ message: Message; scope: 'me' | 'everyone' } | null>(null);
+	const [forwarding, setForwarding] = useState<Message | null>(null);
+	const [searchOpen, setSearchOpen] = useState(false);
+	const [search, setSearch] = useState<{ query: string; currentId: string | null }>({ query: '', currentId: null });
+	const [emojiOpen, setEmojiOpen] = useState(false);
+	const emojiButtonRef = useRef<HTMLButtonElement>(null);
+	const [previewImages, setPreviewImages] = useState<File[]>([]);
+
+	// ---- Scrolling: older pages, jumps, "new messages" button ----
+	const anchorRef = useRef<{ height: number; top: number; firstId?: string } | null>(null);
+	const lastIdRef = useRef<string>();
+	const [unseen, setUnseen] = useState(0);
+	const [atBottom, setAtBottom] = useState(true);
+	const [pendingJump, setPendingJump] = useState<string | null>(null);
+	const [flashId, setFlashId] = useState<string | null>(null);
+
 	useLayoutEffect(() => {
 		const el = bottomRef.current;
 		if (!el) return;
+		// Older messages were added above: keep what the reader was looking at where it was
+		if (anchorRef.current && messages[0]?._id !== anchorRef.current.firstId) {
+			el.scrollTop = el.scrollHeight - anchorRef.current.height + anchorRef.current.top;
+			anchorRef.current = null;
+			return;
+		}
 		const last = messages[messages.length - 1];
-		if (stickToBottom.current || last?.sender === user?._id) el.scrollTop = el.scrollHeight;
-	}, [messages, uploads, partnerTyping, loading, user?._id]);
+		const lastChanged = last?._id !== lastIdRef.current;
+		const previousIndex = messages.findIndex((m) => m._id === lastIdRef.current);
+		lastIdRef.current = last?._id;
+		if (pendingJump) return; // a jump is about to put a message in the middle of the screen
+		// Follow new messages, unless the reader scrolled up. Their own new message always scrolls down.
+		if (stickToBottom.current || (lastChanged && last?.sender === user?._id && !hasNewer)) {
+			el.scrollTop = el.scrollHeight;
+			return;
+		}
+		// The reader is higher up: count the partner's new messages for the button
+		if (lastChanged && previousIndex >= 0) {
+			const fresh = messages.slice(previousIndex + 1).filter((m) => m.sender !== user?._id).length;
+			if (fresh) setUnseen((n) => n + fresh);
+		}
+	}, [messages, uploads, partnerTyping, loading, user?._id, hasNewer, pendingJump]);
+
+	// A page that does not fill the screen has no scrollbar to scroll: fetch the next older page by itself
+	useEffect(() => {
+		const el = bottomRef.current;
+		if (!loading && !loadingOlder && hasMore && el && el.scrollHeight <= el.clientHeight + 40) {
+			anchorRef.current = { height: el.scrollHeight, top: el.scrollTop, firstId: messages[0]?._id };
+			loadOlder();
+		}
+	}, [loading, loadingOlder, hasMore, messages, loadOlder]);
+
+	// Show a message: load the part of the history around it if needed, scroll to it and light it up for a moment
+	const jumpTo = useCallback(
+		async (id: string) => {
+			stickToBottom.current = false;
+			if (await ensureLoaded(id)) setPendingJump(id);
+		},
+		[ensureLoaded]
+	);
+	useEffect(() => {
+		if (!pendingJump) return;
+		const node = document.getElementById(`msg-${pendingJump}`);
+		if (!node) return;
+		node.scrollIntoView({ block: 'center' });
+		setFlashId(pendingJump);
+		setPendingJump(null);
+		const timer = setTimeout(() => setFlashId(null), 1800);
+		return () => clearTimeout(timer);
+	}, [pendingJump, messages]);
+
+	// Opened from the starred list: /chats/:id?jump=<message id>
+	const jumpParam = searchParams.get('jump');
+	useEffect(() => {
+		if (!jumpParam || loading) return;
+		jumpTo(jumpParam);
+		setSearchParams({}, { replace: true });
+	}, [jumpParam, loading, jumpTo, setSearchParams]);
+
+	const scrollToBottom = async () => {
+		if (hasNewer) await showLatest();
+		stickToBottom.current = true;
+		setUnseen(0);
+		requestAnimationFrame(() => {
+			const el = bottomRef.current;
+			if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+		});
+	};
+
+	const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+		const el = e.currentTarget;
+		const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+		stickToBottom.current = fromBottom < 120 && !hasNewer;
+		setAtBottom(fromBottom < 120);
+		if (fromBottom < 120 && !hasNewer) setUnseen(0);
+		if (el.scrollTop < 100 && hasMore && !loadingOlder) {
+			anchorRef.current = { height: el.scrollHeight, top: el.scrollTop, firstId: messages[0]?._id };
+			loadOlder().then((added) => !added && (anchorRef.current = null));
+		}
+		if (hasNewer && fromBottom < 300) loadNewer();
+	};
 
 	// ---- Voice notes ----
 	// Recorded in the browser's own format (WebM in Chrome, MP4 in Safari) and named so, so it plays everywhere.
@@ -169,7 +292,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const fileChangeHandler = (e: React.ChangeEvent<HTMLInputElement>, key: string) => {
 		const files = e.target?.files ? Array.from(e.target.files) : [];
 		e.target.value = '';
-		sendFiles(files, key);
+		if (key === 'Images') return setPreviewImages((prev) => [...prev, ...files].slice(0, MAX_STAGED));
+		sendFiles(files, key, { replyTo: takeReply() });
 	};
 
 	const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -193,7 +317,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		setStagedFiles((prev) => prev.filter((f) => f.id !== id));
 	};
 
-	const sendStagedFiles = () => {
+	const sendStagedFiles = (replyId?: string) => {
 		if (stagedFiles.length === 0) return;
 		const files = stagedFiles.map((f) => f.file);
 		stagedFiles.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
@@ -201,18 +325,77 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		const images = files.filter((f) => f.type.startsWith('image/'));
 		const videos = files.filter((f) => f.type.startsWith('video/'));
 		const others = files.filter((f) => !f.type.startsWith('image/') && !f.type.startsWith('video/'));
-		if (images.length) sendFiles(images, 'Images');
-		if (videos.length) sendFiles(videos, 'Videos');
-		if (others.length) sendFiles(others, 'Files');
+		// only the first message quotes the reply
+		let quoted = replyId;
+		const quote = () => {
+			const id = quoted;
+			quoted = undefined;
+			return { replyTo: id };
+		};
+		if (images.length) sendFiles(images, 'Images', quote());
+		if (videos.length) sendFiles(videos, 'Videos', quote());
+		if (others.length) sendFiles(others, 'Files', quote());
 	};
 
-	const handleEnterSend = () => {
-		sendStagedFiles();
+	// The reply bar is used up by whatever is sent next
+	const takeReply = () => {
+		const id = replyTo?._id;
+		setReplyTo(null);
+		return id;
+	};
+
+	const cancelEdit = () => {
+		setEditing(null);
+		setNewMessage('');
+	};
+
+	const handleEnterSend = async () => {
+		if (editing) {
+			const text = newMessage.trim();
+			if (!text) return;
+			if (text !== editing.content && !(await editMessage(editing._id, text))) return;
+			return cancelEdit();
+		}
+		const replyId = takeReply();
+		sendStagedFiles(replyId);
 		if (newMessage.trim()) {
-			send(newMessage);
+			send(newMessage, stagedFiles.length ? undefined : replyId);
 			setNewMessage('');
 			messageInputRef.current?.focus();
 		}
+	};
+
+	const insertEmoji = (emoji: string) => {
+		const el = messageInputRef.current;
+		const start = el?.selectionStart ?? newMessage.length;
+		const end = el?.selectionEnd ?? start;
+		setNewMessage(newMessage.slice(0, start) + emoji + newMessage.slice(end));
+		notifyTyping();
+		// put the cursor right after the emoji, once React has updated the text
+		requestAnimationFrame(() => {
+			el?.focus();
+			el?.setSelectionRange(start + emoji.length, start + emoji.length);
+		});
+	};
+
+	const actions: BubbleActions = {
+		onReply: (m) => {
+			setEditing(null);
+			setReplyTo(m);
+			messageInputRef.current?.focus();
+		},
+		onEdit: (m) => {
+			setReplyTo(null);
+			setEditing(m);
+			setNewMessage(m.content);
+			messageInputRef.current?.focus();
+		},
+		onDelete: (m, scope) => setDeleting({ message: m, scope }),
+		onReact: (m, emoji) => react(m._id, emoji),
+		onStar: (m, starred) => star(m._id, starred),
+		onForward: setForwarding,
+		onRetry: retry,
+		onJump: jumpTo,
 	};
 
 	return (
@@ -234,19 +417,31 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						/>
 						<div className='flex min-w-0 flex-1 flex-col'>
 							<span className='truncate font-semibold text-gray-900'>{partner?.name || 'Deleted user'}</span>
-							<span className='h-4 text-xs text-gray-500'>{partnerTyping ? <span className='font-medium text-green-600'>typing…</span> : online ? 'Online' : ''}</span>
+							<span className='h-4 truncate text-xs text-gray-500'>{partnerTyping ? <span className='font-medium text-green-600'>typing…</span> : online ? 'Online' : formatLastSeen(seenAt)}</span>
 						</div>
 					</div>
 				</div>
+				<Button variant='ghost' size='icon' className='text-gray-600' aria-label='Search in this chat' title='Search in this chat' onClick={() => setSearchOpen((v) => !v)}>
+					<Search size={20} />
+				</Button>
 			</div>
+			{searchOpen && (
+				<ChatSearchBar
+					chatId={chat._id}
+					onJump={jumpTo}
+					onChange={setSearch}
+					onClose={() => {
+						setSearchOpen(false);
+						setSearch({ query: '', currentId: null });
+					}}
+				/>
+			)}
 
+			<div className='relative flex min-h-0 flex-1 flex-col'>
 			<div
 				className='min-h-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden bg-gray-50 p-4'
 				ref={bottomRef}
-				onScroll={(e) => {
-					const el = e.currentTarget;
-					stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-				}}
+				onScroll={handleScroll}
 				style={{ scrollbarWidth: 'thin', scrollbarColor: '#641368 #f3e8ff' }}
 			>
 				<style
@@ -270,6 +465,11 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				/>
 				{!loading ? (
 					<>
+						{loadingOlder && (
+							<div className='flex justify-center' role='status' aria-label='Loading older messages'>
+								<Loader2 className='animate-spin text-purple-500' />
+							</div>
+						)}
 						{error && <p className='mx-auto w-fit rounded-lg bg-white px-4 py-2 text-sm text-red-600 shadow-sm'>{error}</p>}
 						{!error && messages.length === 0 && uploads.length === 0 && (
 							<div className='flex justify-center'>
@@ -280,52 +480,19 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 							const isUserMessage = msg.sender === user?._id;
 							const prevMsg = msgIndex > 0 ? list[msgIndex - 1] : null;
 							const continuesGroup = !!prevMsg && (prevMsg.sender === user?._id) === isUserMessage;
-							const showTail = !continuesGroup;
 							return (
-								<div className={`flex ${isUserMessage ? 'justify-end' : 'justify-start'} ${continuesGroup ? '!mt-1' : ''}`} key={msg._id}>
-									<div
-										className={`relative max-w-[85%] rounded-xl border px-4 py-3 shadow-sm lg:max-w-2xl ${
-											isUserMessage ? 'border-[#FFE1FE] bg-[#FFE1FE] text-black' : 'border-gray-200 bg-white text-gray-900'
-										} ${showTail ? (isUserMessage ? 'rounded-tr-none' : 'rounded-tl-none') : ''}`}
-									>
-										{/* Pointed tail at the top corner on the sender's side: 8 px stick out into the list's padding and 2 px lie over the bubble's border */}
-										{showTail &&
-											(isUserMessage ? (
-												<svg aria-hidden width='10' height='12' viewBox='0 0 10 12' className='pointer-events-none absolute' style={{ top: -1, right: -9 }}>
-													<path d='M0 0 H10 L2 12 H0 Z' fill='#FFE1FE' />
-												</svg>
-											) : (
-												<svg aria-hidden width='10' height='12' viewBox='0 0 10 12' className='pointer-events-none absolute' style={{ top: -1, left: -9 }}>
-													<path d='M10 0 H0 L8 12 H10 Z' fill='#FFFFFF' />
-													{/* the bubble's grey border, continued around the tail */}
-													<path d='M10 0.5 H0.9 L8.5 12' fill='none' stroke='#E5E7EB' strokeWidth='1' />
-												</svg>
-											))}
-										{msg.attachments?.map((attachment, index) => (
-											<div className='mb-2 max-w-[100%]' key={index}>
-												<RenderAttachment file={fileFormat(attachment.url, attachment.kind)} url={fileUrl(attachment.url)} name={attachment.name} />
-											</div>
-										))}
-										{/* A very long word (or link) breaks inside the bubble instead of running out of it */}
-										{msg.content && <LinkifiedText className='whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere] sm:text-base' text={msg.content.trim()} />}
-										<p className={`mt-1 flex items-center justify-end gap-1 text-right text-[10px] ${isUserMessage ? 'text-black/60' : 'text-gray-400'}`}>
-											<span>{formatClock(msg.createdAt)}</span>
-											{isUserMessage && (
-												<span>
-													{msg.status === 'sending' && <Clock className='inline h-3 w-3 text-gray-500' />}
-													{msg.status === 'failed' && (
-														<button type='button' onClick={() => retry(msg._id)} className='font-medium text-red-600 underline'>
-															Not sent, tap to retry
-														</button>
-													)}
-													{(!msg.status || msg.status === 'sent') && <Check className='inline h-3 w-3 text-gray-500' />}
-													{msg.status === 'delivered' && <CheckCheck className='inline h-3.5 w-3.5 text-gray-500' />}
-													{msg.status === 'read' && <CheckCheck className='inline h-3.5 w-3.5 text-sky-500' />}
-												</span>
-											)}
-										</p>
-									</div>
-								</div>
+								<MessageBubble
+									key={msg._id}
+									msg={msg}
+									mine={isUserMessage}
+									myId={user?._id ?? ''}
+									showTail={!continuesGroup}
+									actions={actions}
+									partnerName={partner?.name || 'Them'}
+									highlight={search.query}
+									current={search.currentId === msg._id}
+									flash={flashId === msg._id}
+								/>
 							);
 						})}
 						{uploads.map((u) => (
@@ -346,6 +513,18 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						))}
 					</div>
 				)}
+			</div>
+			{(!atBottom || hasNewer) && (
+				<button
+					type='button'
+					onClick={scrollToBottom}
+					aria-label={unseen ? `${unseen} new message${unseen > 1 ? 's' : ''}, scroll to the bottom` : hasNewer ? 'Jump to the latest messages' : 'Scroll to the bottom'}
+					className='absolute bottom-4 right-4 z-10 flex h-11 w-11 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-600 shadow-lg hover:bg-gray-50'
+				>
+					<ArrowDown size={20} />
+					{unseen > 0 && <span className='absolute -right-1 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full bg-[#641368] px-1 text-[11px] font-bold text-white'>{unseen > 99 ? '99+' : unseen}</span>}
+				</button>
+			)}
 			</div>
 
 			{/* Typing indicator bar, just above the input */}
@@ -369,6 +548,18 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				<input type='file' multiple accept='image/png, image/jpeg, image/jpg, image/gif' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Images')} ref={imageRef} />
 				<input type='file' multiple accept='.pdf,.doc,.docx' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Files')} ref={fileRef} />
 				<input type='file' multiple accept='video/*' style={{ display: 'none' }} onChange={(e) => fileChangeHandler(e, 'Videos')} ref={videoRef} />
+				{(replyTo || editing) && (
+					<div className='mb-2 flex items-center gap-2 rounded-xl border-l-4 border-purple-500 bg-purple-50 px-3 py-2 text-sm'>
+						{editing ? <Pencil size={16} className='shrink-0 text-purple-700' /> : <CornerUpLeft size={16} className='shrink-0 text-purple-700' />}
+						<div className='min-w-0 flex-1'>
+							<p className='text-xs font-semibold text-purple-700'>{editing ? 'Editing message' : `Replying to ${replyTo?.sender === user?._id ? 'yourself' : partner?.name || 'them'}`}</p>
+							<p className='truncate text-gray-600'>{editing ? editing.content : replyTo?.content || (replyTo?.attachments?.length ? '📎 Attachment' : '')}</p>
+						</div>
+						<button type='button' aria-label={editing ? 'Cancel editing' : 'Cancel reply'} onClick={() => (editing ? cancelEdit() : setReplyTo(null))} className='rounded-full p-1 text-gray-500 hover:bg-purple-100'>
+							<X size={16} />
+						</button>
+					</div>
+				)}
 				{stagedFiles.length > 0 && (
 					<div className='mb-2 flex gap-2 overflow-x-auto px-1 pb-1'>
 						{stagedFiles.map(({ id, file, preview }) => (
@@ -385,6 +576,11 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						))}
 					</div>
 				)}
+				{emojiOpen && (
+					<div className='absolute bottom-full left-2 z-30 mb-2 sm:left-4'>
+						<EmojiPicker anchorRef={emojiButtonRef} onClose={() => setEmojiOpen(false)} onPick={insertEmoji} />
+					</div>
+				)}
 				<ChatComposer
 					textareaRef={messageInputRef}
 					placeholder='Type a message'
@@ -396,8 +592,17 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					}}
 					onSend={handleEnterSend}
 					onPaste={handlePaste}
+					onKeyDown={(e) => {
+						if (e.key === 'Escape') {
+							if (editing) cancelEdit();
+							else if (replyTo) setReplyTo(null);
+						}
+					}}
 					leading={
 						<>
+							<Button ref={emojiButtonRef} variant='ghost' size='icon' type='button' aria-label='Emoji' aria-expanded={emojiOpen} title='Emoji' onClick={() => setEmojiOpen((v) => !v)} className={composerIconClass}>
+								<Smile />
+							</Button>
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild>
 									<Button variant='ghost' size='icon' type='button' aria-label='Attach a file' title='Attach a file' className={composerIconClass}>
@@ -452,6 +657,31 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					}
 				/>
 			</div>
+
+			{previewImages.length > 0 && (
+				<ImagePreviewDialog
+					files={previewImages}
+					onFilesChange={setPreviewImages}
+					onClose={() => setPreviewImages([])}
+					onSend={(files, caption) => {
+						setPreviewImages([]);
+						sendFiles(files, 'Images', { caption, replyTo: takeReply() });
+					}}
+				/>
+			)}
+			{forwarding && <ForwardDialog message={forwarding} onClose={() => setForwarding(null)} />}
+			{deleting && (
+				<ConfirmDialog
+					title={deleting.scope === 'everyone' ? 'Delete for everyone?' : 'Delete for you?'}
+					text={deleting.scope === 'everyone' ? 'Everyone in this chat will see "This message was deleted". Attached files are removed too.' : 'The message disappears for you only. The other person still sees it.'}
+					confirmLabel='Delete'
+					onClose={() => setDeleting(null)}
+					onConfirm={() => {
+						deleteMessage(deleting.message._id, deleting.scope);
+						setDeleting(null);
+					}}
+				/>
+			)}
 
 			{/* Voice Message Preview Modal */}
 			<Dialog open={isOpen}>

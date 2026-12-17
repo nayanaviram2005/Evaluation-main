@@ -1,6 +1,8 @@
-import { CheckCheck, LogOut, MessageSquarePlus, Search } from 'lucide-react';
+import { CheckCheck, LogOut, MessageSquarePlus, Search, Star } from 'lucide-react';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { ProfileDialog } from '~/components/ProfileDialog';
+import { StarredDialog } from '~/components/StarredDialog';
 import { useAuth } from '~/context/AuthContext';
 import { fileUrl } from '~/lib/api';
 import type { ChatSummary } from '~/types';
@@ -72,7 +74,9 @@ let savedListScrollTop = 0;
 const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => {
 	const navigate = useNavigate();
 	const { chatId } = useParams();
-	const { logout } = useAuth();
+	const { user, logout } = useAuth();
+	const [showProfile, setShowProfile] = useState(false);
+	const [showStarred, setShowStarred] = useState(false);
 	const [query, setQuery] = useState('');
 	const [filter, setFilter] = useState<Filter>('all');
 	const listRef = useRef<HTMLDivElement>(null);
@@ -94,7 +98,20 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 	return (
 		<aside className={`${chatId ? 'hidden md:flex' : 'flex'} min-h-0 w-full shrink-0 flex-col border-r border-gray-200 bg-white md:w-[340px] lg:w-[380px]`}>
 			<div className='flex items-center gap-2 px-4 pb-2 pt-4'>
+				<button type='button' aria-label='Your profile' title='Your profile' onClick={() => setShowProfile(true)} className='shrink-0 rounded-full'>
+					<img
+						src={user?.avatarUrl ? fileUrl(user.avatarUrl) : '/assets/person.jpg'}
+						alt=''
+						className='h-9 w-9 rounded-full object-cover'
+						onError={(e) => {
+							e.currentTarget.src = '/assets/person.jpg';
+						}}
+					/>
+				</button>
 				<h1 className='flex-1 text-[22px] font-bold text-[#641368]'>Chats</h1>
+				<button type='button' aria-label='Starred messages' title='Starred messages' onClick={() => setShowStarred(true)} className='rounded-full p-2 text-gray-600 hover:bg-gray-100'>
+					<Star size={20} />
+				</button>
 				<button type='button' aria-label='New chat' title='New chat' onClick={onNewChat} className='rounded-full p-2 text-gray-600 hover:bg-gray-100'>
 					<MessageSquarePlus size={22} />
 				</button>
@@ -158,7 +175,7 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 										) : (
 											<>
 												{mine && last && <CheckCheck size={16} className={`shrink-0 ${last.status === 'read' ? 'text-purple-500' : 'text-gray-400'}`} />}
-												<span className={`truncate ${unread ? 'font-medium text-gray-800' : ''}`}>{last ? previewOf(last.content, last.hasAttachments) : 'No messages yet'}</span>
+												<span className={`truncate ${unread ? 'font-medium text-gray-800' : ''}`}>{last ? previewOf(last.content, last.hasAttachments, last.deleted) : 'No messages yet'}</span>
 											</>
 										)
 									}
@@ -179,6 +196,8 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 					</div>
 				)}
 			</div>
+			{showProfile && <ProfileDialog onClose={() => setShowProfile(false)} />}
+			{showStarred && <StarredDialog onClose={() => setShowStarred(false)} />}
 		</aside>
 	);
 };
