@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { ChatSummary, Message, MessageStatus, User } from '~/types';
+import { e2ee, LOCKED_TEXT } from '~/crypto/service';
+import { useE2EE } from '~/hooks/useE2EE';
+import type { ChatSettings, ChatSummary, Message, MessageStatus, User } from '~/types';
+import { compareChats } from '~/utils/chats';
 
 export const INBOX_KEY = ['chats'];
 export const fetchChats = async () => (await api.get('/chats')).data.chats as ChatSummary[];
 
-const byLatest = (a: ChatSummary, b: ChatSummary) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime();
 const isVisible = () => document.visibilityState === 'visible';
 
 /**
@@ -19,6 +22,7 @@ const isVisible = () => document.visibilityState === 'visible';
 export const useChatInbox = (openChatId?: string) => {
 	const { user, updateUser } = useAuth();
 	const { socket } = useSocket();
+	const navigate = useNavigate();
 	const queryClient = useQueryClient();
 	const openRef = useRef(openChatId);
 	openRef.current = openChatId;
@@ -55,11 +59,12 @@ export const useChatInbox = (openChatId?: string) => {
 							: {
 									...c,
 									lastActivityAt: msg.createdAt,
-									lastMessage: { _id: msg._id, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted, senderId: msg.sender, status: msg.status, createdAt: msg.createdAt },
-									unreadCount: mine || looking ? c.unreadCount : (c.unreadCount || 0) + 1,
+									lastMessage: { _id: msg._id, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted, encrypted: msg.encrypted, senderId: msg.sender, status: msg.status, createdAt: msg.createdAt },
+									// my own messages, notices ("Ann added Bob") and what I am looking at are not "unread"
+									unreadCount: mine || looking || msg.type === 'system' ? c.unreadCount : (c.unreadCount || 0) + 1,
 								}
 					)
-					.sort(byLatest)
+					.sort(compareChats)
 			);
 		},
 		[queryClient, update]
@@ -69,6 +74,7 @@ export const useChatInbox = (openChatId?: string) => {
 
 	useSocketEvent<Message>('newMessageReceived', (msg) => {
 		applyMessage(msg, false);
+		if (msg.type === 'system') return;
 		const looking = openRef.current === msg.chat && isVisible();
 		socket?.emit(looking ? 'messages_read' : 'message_delivered', { chatId: msg.chat, messageIds: [msg._id] });
 	});
@@ -85,7 +91,7 @@ export const useChatInbox = (openChatId?: string) => {
 		update((chats) =>
 			chats.map((c) =>
 				c._id === msg.chat && c.lastMessage?._id === msg._id
-					? { ...c, lastMessage: { ...c.lastMessage, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted } }
+					? { ...c, lastMessage: { ...c.lastMessage, content: msg.content, hasAttachments: !!msg.attachments?.length, deleted: msg.deleted, encrypted: msg.encrypted } }
 					: c
 			)
 		)
@@ -103,10 +109,40 @@ export const useChatInbox = (openChatId?: string) => {
 		update((chats) => chats.map((c) => (c.partner?._id === profile._id ? { ...c, partner: { ...c.partner, ...profile } } : c)));
 	});
 
+	// a group changed (name, members, admins): keep my own bits (last message, unread, settings) and take the rest
+	useSocketEvent<ChatSummary>('chatUpdated', (chat) => {
+		e2ee.forgetPeer(chat._id); // encryption was turned on, or the other person's key changed
+		const known = (queryClient.getQueryData<ChatSummary[]>(INBOX_KEY) ?? []).some((c) => c._id === chat._id);
+		if (!known) return void queryClient.invalidateQueries({ queryKey: INBOX_KEY }); // I was just added
+		update((chats) => chats.map((c) => (c._id === chat._id ? { ...c, ...chat, lastMessage: c.lastMessage, unreadCount: c.unreadCount, settings: c.settings } : c)));
+	});
+
+	// I was removed from a group (or left it)
+	useSocketEvent<{ chatId: string }>('chatRemoved', ({ chatId }) => {
+		update((chats) => chats.filter((c) => c._id !== chatId));
+		if (openRef.current === chatId) navigate('/chats', { replace: true });
+	});
+
+	// pin / mute / archive changed on one of my apps
+	useSocketEvent<ChatSettings & { chatId: string }>('chatSettings', ({ chatId, ...settings }) => update((chats) => chats.map((c) => (c._id === chatId ? { ...c, settings } : c)).sort(compareChats)));
+
 	// the chat on screen has no unread messages
 	useEffect(() => {
 		if (openChatId) clearUnread(openChatId);
 	}, [openChatId, query.data, clearUnread]);
 
-	return { chats: query.data ?? [], loading: query.isLoading, error: query.error, clearUnread };
+	const sorted = useMemo(() => [...(query.data ?? [])].sort(compareChats), [query.data]);
+
+	// the last message of an end-to-end encrypted chat is ciphertext: show it decrypted (and read it, if it is not yet)
+	useE2EE();
+	useEffect(() => {
+		for (const c of sorted) {
+			const last = c.lastMessage;
+			if (last?.encrypted && last.content && !last.deleted && user && e2ee.peek(last.content) === undefined) void e2ee.decryptMany(c._id, user._id, [{ content: last.content, sender: last.senderId }]);
+		}
+	}, [sorted, user]);
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	const chats = useMemo(() => sorted.map((c) => (c.lastMessage?.encrypted && c.lastMessage.content ? { ...c, lastMessage: { ...c.lastMessage, content: e2ee.peek(c.lastMessage.content) ?? (e2ee.peek(c.lastMessage.content) === null ? LOCKED_TEXT : '') } } : c)), [sorted, e2ee.version]);
+
+	return { chats, loading: query.isLoading, error: query.error, clearUnread };
 };

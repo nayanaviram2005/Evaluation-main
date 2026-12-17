@@ -1,23 +1,32 @@
 import { Loader2, MessageCircle } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
 import ChatList from '~/components/ChatList';
 import { ConversationView } from '~/components/ConversationView';
+import { EncryptionDialog } from '~/components/EncryptionDialog';
+import { GroupDialog } from '~/components/GroupDialog';
 import { NewChatDialog } from '~/components/NewChatDialog';
 import { useSocketEvent } from '~/context/SocketContext';
 import { useChatInbox } from '~/hooks/useChatInbox';
+import { useE2EE, useE2EESetup } from '~/hooks/useE2EE';
+import { useNotifications } from '~/hooks/useNotifications';
 import { api } from '~/lib/api';
 import type { ChatSummary } from '~/types';
+import { chatTitle } from '~/utils/chats';
 
 const TYPING_TIMEOUT_MS = 6000;
 
 /** The whole app after login: the chat list on the left, the open chat on the right (one at a time on a phone) */
 export const ChatsPage = () => {
 	const { chatId } = useParams();
+	useE2EESetup(); // this device's encryption keys (made on first login)
+	const e2ee = useE2EE();
+	const [showKeys, setShowKeys] = useState(false);
 	const { chats, loading } = useChatInbox(chatId);
 	const [showNewChat, setShowNewChat] = useState(false);
+	const [showNewGroup, setShowNewGroup] = useState(false);
 	const [typing, setTyping] = useState<Record<string, boolean>>({});
 
 	// "typing…" in the chat list, for every chat (the open chat shows its own in the header)
@@ -38,14 +47,17 @@ export const ChatsPage = () => {
 	});
 	const chat = fromList || fetched;
 
-	useEffect(() => {
-		document.title = chat?.partner?.name ? `${chat.partner.name} · Vedaz Chat` : 'Vedaz Chat';
-	}, [chat?.partner?.name]);
+	useNotifications(chats, chatId, chat ? `${chatTitle(chat)} · Vedaz Chat` : 'Vedaz Chat');
 
 	return (
 		<div className='flex h-[100dvh] w-full overflow-hidden bg-white'>
+			{e2ee.status === 'needs-restore' && (
+				<button type='button' onClick={() => setShowKeys(true)} className='fixed inset-x-0 top-0 z-[200] bg-amber-100 px-4 py-1.5 text-center text-xs font-medium text-amber-900'>
+					This device doesn’t have your encryption key, so encrypted chats are locked. Tap to restore it.
+				</button>
+			)}
 			<>
-				<ChatList chats={chats} loading={loading} typing={typing} onNewChat={() => setShowNewChat(true)} />
+				<ChatList chats={chats} loading={loading} typing={typing} onNewChat={() => setShowNewChat(true)} onNewGroup={() => setShowNewGroup(true)} />
 			</>
 
 			<main className={clsx('min-h-0 min-w-0 flex-1 flex-col', chatId ? 'fixed inset-0 z-[100] flex md:static md:z-auto' : 'hidden md:flex')}>
@@ -69,6 +81,8 @@ export const ChatsPage = () => {
 			</main>
 
 			{showNewChat && <NewChatDialog onClose={() => setShowNewChat(false)} />}
+			{showKeys && <EncryptionDialog onClose={() => setShowKeys(false)} />}
+			{showNewGroup && <GroupDialog onClose={() => setShowNewGroup(false)} />}
 		</div>
 	);
 };

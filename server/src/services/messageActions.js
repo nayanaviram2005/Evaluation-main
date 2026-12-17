@@ -7,7 +7,9 @@ const Message = require('../models/message.model');
 const HttpError = require('../utils/httpError');
 const { emitToUser } = require('../socket/realtime');
 const { UPLOAD_DIR } = require('../middleware/upload');
-const { findChatFor } = require('../utils/chatAccess');
+const User = require('../models/user.model');
+const { assertEnvelope } = require('../utils/e2ee');
+const { findChatFor, otherParticipants } = require('../utils/chatAccess');
 const { createMessage, toDto } = require('./messageService');
 
 const EDIT_WINDOW_MS = 15 * 60 * 1000; // the sender can edit for 15 minutes
@@ -38,6 +40,18 @@ const editMessage = async ({ chat, userId, messageId, content }) => {
 	if (message.deletedAt) throw new HttpError(400, 'This message was deleted');
 	if (Date.now() - message.createdAt.getTime() > EDIT_WINDOW_MS) throw new HttpError(400, 'Messages can only be edited for 15 minutes after sending');
 	const text = String(content ?? '').trim();
+	if (message.encrypted) {
+		// an edit of an encrypted message must be ciphertext too, for the same two keys
+		const receiverId = otherParticipants(chat, userId)[0];
+		const [sender, receiver] = await Promise.all([User.findById(userId, { publicKeys: 1 }).lean(), User.findById(receiverId, { publicKeys: 1 }).lean()]);
+		assertEnvelope(text, sender, receiver);
+		message.content = text;
+		message.editedAt = new Date();
+		await message.save();
+		await broadcastUpdate(chat, message);
+		return message;
+	}
+	if (chat.encrypted) throw new HttpError(400, 'This chat is end-to-end encrypted: text must be encrypted by the app');
 	if (!text && !message.attachments.length) throw new HttpError(400, 'Message is empty');
 	if (text.length > MAX_LENGTH) throw new HttpError(400, `Message is too long (max ${MAX_LENGTH} characters)`);
 	if (text === message.content) return message; // nothing changed: no "edited" label
@@ -109,6 +123,8 @@ const setStarred = async ({ chat, userId, messageId, starred }) => {
 const forwardMessage = async ({ chat, userId, messageId, targetChatIds }) => {
 	const message = await requireMessage(chat, messageId, userId);
 	if (message.deletedAt) throw new HttpError(400, 'This message was deleted');
+	// ciphertext is tied to this chat's two keys; re-encrypting for another chat would need the sender's app
+	if (message.encrypted) throw new HttpError(400, "Encrypted messages can't be forwarded");
 	const ids = [...new Set((Array.isArray(targetChatIds) ? targetChatIds : []).map(String))];
 	if (!ids.length || ids.length > MAX_FORWARD_TARGETS) throw new HttpError(400, `Choose between 1 and ${MAX_FORWARD_TARGETS} chats`);
 

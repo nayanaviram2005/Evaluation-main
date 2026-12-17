@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '~/lib/api';
 import { useAuth } from '~/context/AuthContext';
 import { useSocket, useSocketEvent } from '~/context/SocketContext';
-import type { Message, MessageStatus } from '~/types';
+import { e2ee } from '~/crypto/service';
+import { useE2EE } from '~/hooks/useE2EE';
+import type { ChatSummary, Message, MessageStatus } from '~/types';
 import { makeMessageId, mergeMessages } from '~/utils/messages';
+import { outbox } from '~/utils/outbox';
 import { toast } from 'sonner';
 
-const SEND_TIMEOUT_MS = 10_000;
-
-type Pending = { text: string; replyTo?: string };
 type Page = { messages: Message[]; hasMore: boolean; hasNewer: boolean };
 
 const isUnsent = (m: Message) => m.status === 'sending' || m.status === 'failed';
@@ -17,25 +17,29 @@ const isUnsent = (m: Message) => m.status === 'sending' || m.status === 'failed'
  * Everything about one open conversation: its messages, sending (optimistic, with retry), ticks, typing, paging,
  * and the things you can do to a message (reply, edit, delete, react, star).
  *
- * Sending: the message is shown at once as "sending" with an id made in the browser. The server saves it with the same
- * id and answers with `messageSent` ("sent"). No answer in 10 s -> "failed", and the retry button sends the same id again
- * (the server stores a message id only once, so a retry can never duplicate it).
+ * Sending: the message is shown at once as "sending" with an id made in the browser and put in the outbox (utils/outbox.ts),
+ * which keeps it across reloads and sends it, in order, whenever the connection is up. The server saves it with the same
+ * id and answers with `messageSent` ("sent"). Offline is not a failure: it just stays "sending". Only a refusal by the
+ * server shows "failed", and the retry button sends the same id again (a message id is stored once, so no duplicates).
  *
  * Paging: the list always holds one unbroken run of the history. `hasMore` = older messages exist (scroll up to load them),
  * `hasNewer` = we jumped into the middle and newer ones exist. While `hasNewer`, live messages are NOT appended
  * (that would leave a hole); they arrive with the next "newer" page.
  */
-export const useConversation = (chatId: string) => {
+export const useConversation = (chatId: string, chat?: ChatSummary | null) => {
 	const { user } = useAuth();
+	useE2EE(); // re-render when texts get decrypted
+	const encryptedRef = useRef(!!chat?.encrypted);
+	encryptedRef.current = !!chat?.encrypted;
 	const { socket } = useSocket();
 	const [messages, setMessages] = useState<Message[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
-	const [partnerTyping, setPartnerTyping] = useState(false);
+	// who is typing right now (a group can have several people; the last one to type is shown)
+	const [typingFrom, setPartnerTyping] = useState<string | null>(null);
 	const [hasMore, setHasMore] = useState(false);
 	const [hasNewer, setHasNewer] = useState(false);
 	const [loadingOlder, setLoadingOlder] = useState(false);
-	const pending = useRef(new Map<string, Pending>());
 	const typingTimer = useRef<ReturnType<typeof setTimeout>>();
 	const messagesRef = useRef<Message[]>([]);
 	messagesRef.current = messages;
@@ -43,6 +47,15 @@ export const useConversation = (chatId: string) => {
 	hasNewerRef.current = hasNewer;
 	const busy = useRef(false); // one page request at a time
 	const me = user?._id ?? '';
+
+	// End-to-end encrypted messages arrive as ciphertext: decrypt what is new (the message, or the original quoted in a reply)
+	useEffect(() => {
+		const items = messages.flatMap((m) => [m.encrypted && m.content ? { content: m.content, sender: m.sender } : null, m.replyTo?.encrypted && m.replyTo.content ? { content: m.replyTo.content, sender: m.replyTo.sender } : null]).filter((i): i is { content: string; sender: string } => !!i && e2ee.peek(i.content) === undefined);
+		if (items.length) void e2ee.decryptMany(chatId, me, items);
+	}, [messages, chatId, me]);
+	// what the screen shows: plaintext where we have it (e2ee.version changes whenever that does)
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	const shown = useMemo(() => messages.map((m) => e2ee.view(m)), [messages, e2ee.version]);
 
 	const setStatus = useCallback((id: string, status: MessageStatus, onlyIf?: MessageStatus[]) => {
 		setMessages((prev) => prev.map((m) => (m._id === id && (!onlyIf || onlyIf.includes(m.status)) ? { ...m, status } : m)));
@@ -81,8 +94,13 @@ export const useConversation = (chatId: string) => {
 		setMessages([]);
 		setHasMore(false);
 		setHasNewer(false);
-		setPartnerTyping(false);
+		setPartnerTyping(null);
 		load()
+			.then(() => {
+				// messages written offline (maybe before a reload) that the server has not confirmed yet
+				const waiting: Message[] = outbox.forChat(chatId).map((o) => ({ _id: o.id, chat: chatId, sender: me, content: o.text, status: o.failed ? 'failed' : 'sending', createdAt: o.createdAt }));
+				if (!cancelled && waiting.length) setMessages((prev) => mergeMessages(prev, waiting));
+			})
 			.catch((err) => !cancelled && setError(errorMessage(err, 'Could not load messages')))
 			.finally(() => !cancelled && setLoading(false));
 		return () => {
@@ -177,14 +195,13 @@ export const useConversation = (chatId: string) => {
 	// ---- Live events ----
 	useSocketEvent<Message>('messageSent', (msg) => {
 		if (msg.chat !== chatId) return;
-		pending.current.delete(msg._id);
 		setMessages((prev) => (hasNewerRef.current && !prev.some((m) => m._id === msg._id) ? prev : mergeMessages(prev, [msg])));
 	});
 
 	useSocketEvent<Message>('newMessageReceived', (msg) => {
 		if (msg.chat !== chatId) return;
 		if (!hasNewerRef.current) setMessages((prev) => mergeMessages(prev, [msg]));
-		setPartnerTyping(false);
+		setPartnerTyping(null);
 	});
 
 	// edited, reacted to, starred or deleted for everyone: replace what we have (only if it is loaded)
@@ -205,25 +222,24 @@ export const useConversation = (chatId: string) => {
 
 	useSocketEvent<{ chatId: string; senderId: string }>('typing', (e) => {
 		if (e.chatId !== chatId || e.senderId === me) return;
-		setPartnerTyping(true);
+		setPartnerTyping(e.senderId);
 		clearTimeout(typingTimer.current);
-		typingTimer.current = setTimeout(() => setPartnerTyping(false), 6000); // in case "stopTyping" never comes
+		typingTimer.current = setTimeout(() => setPartnerTyping(null), 6000); // in case "stopTyping" never comes
 	});
-	useSocketEvent<{ chatId: string }>('stopTyping', (e) => e.chatId === chatId && setPartnerTyping(false));
+	useSocketEvent<{ chatId: string }>('stopTyping', (e) => e.chatId === chatId && setPartnerTyping(null));
 	useEffect(() => () => clearTimeout(typingTimer.current), []);
 
 	// ---- Sending ----
-	const emitText = useCallback(
-		(id: string, text: string, replyTo?: string) => {
-			if (!socket) return setStatus(id, 'failed');
-			socket.timeout(SEND_TIMEOUT_MS).emit('newMessage', { chatId, message: text, _id: id, replyTo }, (err: Error | null, res?: { ok: boolean; error?: string }) => {
-				if (err || !res?.ok) {
-					setStatus(id, 'failed', ['sending']);
-					if (res?.error) toast.error(res.error);
+	// the server refused a queued message: show the retry button and say why
+	useEffect(
+		() =>
+			outbox.subscribe((e) => {
+				if (messagesRef.current.some((m) => m._id === e.id)) {
+					setStatus(e.id, 'failed');
+					toast.error(e.error);
 				}
-			});
-		},
-		[socket, chatId, setStatus]
+			}),
+		[setStatus]
 	);
 
 	// Files and voice notes: a "Sending…" placeholder shows while they upload, then the real message replaces it
@@ -237,7 +253,17 @@ export const useConversation = (chatId: string) => {
 			if (hasNewerRef.current) await load();
 			const form = new FormData();
 			form.append('chatId', chatId);
-			if (options.caption?.trim()) form.append('content', options.caption.trim());
+			if (options.caption?.trim()) {
+				// the caption is text: encrypted like a message. (The file itself is NOT encrypted: docs/ENCRYPTION.md)
+				if (encryptedRef.current) {
+					try {
+						form.append('content', await e2ee.encrypt(chatId, options.caption.trim()));
+						form.append('encrypted', 'true');
+					} catch (err) {
+						return void toast.error(errorMessage(err, 'Could not encrypt the caption'));
+					}
+				} else form.append('content', options.caption.trim());
+			}
 			if (options.replyTo) form.append('replyTo', options.replyTo);
 			if (Array.isArray(files)) files.forEach((f) => form.append('files', f));
 			else {
@@ -268,22 +294,18 @@ export const useConversation = (chatId: string) => {
 			if (hasNewerRef.current) await load(); // the new message goes at the end of the real history
 			const id = makeMessageId();
 			setMessages((prev) => mergeMessages(prev, [{ _id: id, chat: chatId, sender: me, content, status: 'sending', createdAt: new Date().toISOString() }]));
-			pending.current.set(id, { text: content, replyTo });
-			emitText(id, content, replyTo);
+			outbox.enqueue({ id, chatId, text: content, encrypt: encryptedRef.current || undefined, replyTo, createdAt: new Date().toISOString() });
 			clearTimeout(typingTimer.current);
 			socket?.emit('stopTyping', { chatId });
 		},
-		[chatId, me, socket, emitText, load]
+		[chatId, me, socket, load]
 	);
 
 	const retry = useCallback(
 		(id: string) => {
-			const p = pending.current.get(id);
-			if (!p) return;
-			setStatus(id, 'sending');
-			emitText(id, p.text, p.replyTo);
+			if (outbox.retry(id)) setStatus(id, 'sending');
 		},
-		[setStatus, emitText]
+		[setStatus]
 	);
 
 	// ---- Things you can do to a message ----
@@ -300,7 +322,16 @@ export const useConversation = (chatId: string) => {
 
 	const editMessage = useCallback(
 		async (id: string, content: string) => {
-			const res = await call(() => api.patch(`/messages/${chatId}/${id}`, { content }), 'Could not edit the message');
+			let body = content;
+			if (messagesRef.current.find((m) => m._id === id)?.encrypted) {
+				try {
+					body = await e2ee.encrypt(chatId, content.trim());
+				} catch (err) {
+					toast.error(errorMessage(err, 'Could not encrypt the message'));
+					return false;
+				}
+			}
+			const res = await call(() => api.patch(`/messages/${chatId}/${id}`, { content: body }), 'Could not edit the message');
 			if (res) apply(res.data.message);
 			return !!res;
 		},
@@ -351,11 +382,12 @@ export const useConversation = (chatId: string) => {
 	useEffect(() => () => clearTimeout(stopTimer.current), [chatId]);
 
 	return {
-		messages,
+		messages: shown,
 		uploads,
 		loading,
 		error,
-		partnerTyping,
+		partnerTyping: typingFrom !== null,
+		typingFrom,
 		hasMore,
 		hasNewer,
 		loadingOlder,

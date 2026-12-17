@@ -1,15 +1,21 @@
-import { CheckCheck, LogOut, MessageSquarePlus, Search, Star } from 'lucide-react';
+import { Archive, ArchiveRestore, BellOff, CheckCheck, LogOut, MessageSquarePlus, MoreVertical, Pin, PinOff, Search, Star, Users, Volume2 } from 'lucide-react';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { toast } from 'sonner';
+import { useQueryClient } from '@tanstack/react-query';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '~/components/ui/dropdown-menu';
+import { NotificationPrompt } from '~/components/NotificationPrompt';
 import { ProfileDialog } from '~/components/ProfileDialog';
 import { StarredDialog } from '~/components/StarredDialog';
 import { useAuth } from '~/context/AuthContext';
-import { fileUrl } from '~/lib/api';
-import type { ChatSummary } from '~/types';
+import { INBOX_KEY } from '~/hooks/useChatInbox';
+import { api, errorMessage, fileUrl } from '~/lib/api';
+import type { ChatSettings, ChatSummary } from '~/types';
+import { chatAvatar, chatTitle, compareChats, personName, settingsOf } from '~/utils/chats';
 import { formatListTime } from '~/utils/format';
 import { previewOf } from '~/utils/messages';
 
-type Filter = 'all' | 'unread';
+type Filter = 'all' | 'unread' | 'archived';
 
 interface ChatListProps {
 	chats: ChatSummary[];
@@ -17,64 +23,39 @@ interface ChatListProps {
 	/** chats whose partner is typing right now */
 	typing?: Record<string, boolean>;
 	onNewChat: () => void;
+	onNewGroup: () => void;
 }
 
 const TypingText = () => <span className='font-medium text-green-600'>typing…</span>;
 
-const UnreadBadge = ({ count }: { count?: number }) =>
+const UnreadBadge = ({ count, muted }: { count?: number; muted?: boolean }) =>
 	count ? (
-		<span className='flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[#641368] px-1.5 text-[11px] font-bold text-white'>{count > 99 ? '99+' : count}</span>
+		<span className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-bold text-white ${muted ? 'bg-gray-400' : 'bg-[#641368]'}`}>{count > 99 ? '99+' : count}</span>
 	) : null;
 
-const Avatar = ({ src, alt }: { src?: string; alt: string }) => (
-	<img
-		src={src ? fileUrl(src) : '/assets/person.jpg'}
-		alt={alt}
-		className='h-12 w-12 shrink-0 rounded-full object-cover'
-		onError={(e) => {
-			e.currentTarget.src = '/assets/person.jpg';
-		}}
-	/>
-);
-
-const Row = ({
-	avatar,
-	title,
-	time,
-	subtitle,
-	badge,
-	active,
-	onClick,
-}: {
-	avatar: React.ReactNode;
-	title: React.ReactNode;
-	time?: React.ReactNode;
-	subtitle: React.ReactNode;
-	badge?: React.ReactNode;
-	active?: boolean;
-	onClick: () => void;
-}) => (
-	<button type='button' onClick={onClick} className={`flex w-full items-center gap-3 px-3 text-left transition-colors hover:bg-gray-50 ${active ? 'bg-purple-50 hover:bg-purple-50' : ''}`}>
-		{avatar}
-		<div className='flex min-w-0 flex-1 flex-col justify-center border-b border-gray-100 py-3'>
-			<div className='flex items-center justify-between gap-2'>
-				<span className='truncate text-[16px] font-medium capitalize text-gray-900'>{title}</span>
-				{time && <span className='shrink-0 text-xs text-gray-500'>{time}</span>}
-			</div>
-			<div className='mt-0.5 flex items-center justify-between gap-2'>
-				<span className='flex min-w-0 items-center gap-1 truncate text-sm text-gray-500'>{subtitle}</span>
-				{badge}
-			</div>
-		</div>
-	</button>
-);
+const Avatar = ({ src, alt, group }: { src?: string; alt: string; group?: boolean }) =>
+	group ? (
+		<span className='flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-purple-100 text-[#641368]' aria-hidden>
+			<Users size={22} />
+		</span>
+	) : (
+		<img
+			src={src ? fileUrl(src) : '/assets/person.jpg'}
+			alt={alt}
+			className='h-12 w-12 shrink-0 rounded-full object-cover'
+			onError={(e) => {
+				e.currentTarget.src = '/assets/person.jpg';
+			}}
+		/>
+	);
 
 let savedListScrollTop = 0;
 
-const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => {
+const ChatList = ({ chats, loading, typing = {}, onNewChat, onNewGroup }: ChatListProps) => {
 	const navigate = useNavigate();
 	const { chatId } = useParams();
 	const { user, logout } = useAuth();
+	const queryClient = useQueryClient();
 	const [showProfile, setShowProfile] = useState(false);
 	const [showStarred, setShowStarred] = useState(false);
 	const [query, setQuery] = useState('');
@@ -84,21 +65,37 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 		if (listRef.current) listRef.current.scrollTop = savedListScrollTop;
 	}, [chats.length > 0]);
 
-	const unreadChats = chats.filter((c) => c.unreadCount).length;
+	const archivedChats = chats.filter((c) => settingsOf(c).archived);
+	const activeChats = chats.filter((c) => !settingsOf(c).archived);
+	const unreadChats = activeChats.filter((c) => c.unreadCount).length;
 	const q = query.trim().toLowerCase();
-	const shown = useMemo(
-		() => chats.filter((c) => (!q || (c.partner?.name || '').toLowerCase().includes(q)) && (filter === 'all' || !!c.unreadCount)),
-		[chats, q, filter]
-	);
+	const shown = useMemo(() => {
+		const pool = filter === 'archived' ? archivedChats : activeChats;
+		return pool.filter((c) => (!q || chatTitle(c).toLowerCase().includes(q)) && (filter !== 'unread' || !!c.unreadCount));
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [chats, q, filter]);
 	const filters: { id: Filter; label: string; count?: number }[] = [
 		{ id: 'all', label: 'All' },
 		{ id: 'unread', label: 'Unread', count: unreadChats },
+		{ id: 'archived', label: 'Archived', count: archivedChats.length },
 	];
+
+	// Pin / mute / archive: mine alone. The server answers with the same `chatSettings` event my other apps get.
+	const changeSettings = async (chat: ChatSummary, changes: Partial<ChatSettings>) => {
+		const previous = queryClient.getQueryData<ChatSummary[]>(INBOX_KEY);
+		queryClient.setQueryData<ChatSummary[]>(INBOX_KEY, (prev = []) => prev.map((c) => (c._id === chat._id ? { ...c, settings: { ...settingsOf(c), ...changes } } : c)).sort(compareChats));
+		try {
+			await api.put(`/chats/${chat._id}/settings`, changes);
+		} catch (err) {
+			queryClient.setQueryData(INBOX_KEY, previous);
+			toast.error(errorMessage(err, 'Could not change the chat'));
+		}
+	};
 
 	return (
 		<aside className={`${chatId ? 'hidden md:flex' : 'flex'} min-h-0 w-full shrink-0 flex-col border-r border-gray-200 bg-white md:w-[340px] lg:w-[380px]`}>
-			<div className='flex items-center gap-2 px-4 pb-2 pt-4'>
-				<button type='button' aria-label='Your profile' title='Your profile' onClick={() => setShowProfile(true)} className='shrink-0 rounded-full'>
+			<div className='flex items-center gap-1 px-4 pb-2 pt-4'>
+				<button type='button' aria-label='Your profile' title='Your profile' onClick={() => setShowProfile(true)} className='mr-1 shrink-0 rounded-full'>
 					<img
 						src={user?.avatarUrl ? fileUrl(user.avatarUrl) : '/assets/person.jpg'}
 						alt=''
@@ -111,6 +108,9 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 				<h1 className='flex-1 text-[22px] font-bold text-[#641368]'>Chats</h1>
 				<button type='button' aria-label='Starred messages' title='Starred messages' onClick={() => setShowStarred(true)} className='rounded-full p-2 text-gray-600 hover:bg-gray-100'>
 					<Star size={20} />
+				</button>
+				<button type='button' aria-label='New group' title='New group' onClick={onNewGroup} className='rounded-full p-2 text-gray-600 hover:bg-gray-100'>
+					<Users size={20} />
 				</button>
 				<button type='button' aria-label='New chat' title='New chat' onClick={onNewChat} className='rounded-full p-2 text-gray-600 hover:bg-gray-100'>
 					<MessageSquarePlus size={22} />
@@ -141,6 +141,8 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 				))}
 			</div>
 
+			<NotificationPrompt />
+
 			<div
 				ref={listRef}
 				onScroll={(e) => {
@@ -161,33 +163,65 @@ const ChatList = ({ chats, loading, typing = {}, onNewChat }: ChatListProps) => 
 					: shown.map((chat) => {
 							const last = chat.lastMessage;
 							const unread = chat.unreadCount || 0;
-							const mine = !!last && last.senderId !== chat.partner?._id;
+							const settings = settingsOf(chat);
+							const mine = !!last && last.senderId === user?._id && last.type !== 'system';
+							const showSender = chat.isGroup && !!last && !mine && last.type !== 'system';
 							return (
-								<Row
-									key={chat._id}
-									active={chatId === chat._id}
-									avatar={<Avatar src={chat.partner?.avatarUrl} alt={chat.partner?.name || 'User'} />}
-									title={chat.partner?.name || 'Deleted user'}
-									time={<span className={unread ? 'font-semibold text-[#641368]' : ''}>{formatListTime(last?.createdAt || chat.lastActivityAt)}</span>}
-									subtitle={
-										typing[chat._id] ? (
-											<TypingText />
-										) : (
-											<>
-												{mine && last && <CheckCheck size={16} className={`shrink-0 ${last.status === 'read' ? 'text-purple-500' : 'text-gray-400'}`} />}
-												<span className={`truncate ${unread ? 'font-medium text-gray-800' : ''}`}>{last ? previewOf(last.content, last.hasAttachments, last.deleted) : 'No messages yet'}</span>
-											</>
-										)
-									}
-									badge={<UnreadBadge count={unread} />}
-									onClick={() => navigate(`/chats/${chat._id}`)}
-								/>
+								<div key={chat._id} className={`group relative flex items-center ${chatId === chat._id ? 'bg-purple-50' : 'hover:bg-gray-50'}`}>
+									<button type='button' onClick={() => navigate(`/chats/${chat._id}`)} className='flex min-w-0 flex-1 items-center gap-3 px-3 text-left'>
+										<Avatar src={chatAvatar(chat)} alt={chatTitle(chat)} group={chat.isGroup} />
+										<div className='flex min-w-0 flex-1 flex-col justify-center border-b border-gray-100 py-3'>
+											<div className='flex items-center justify-between gap-2'>
+												<span className='truncate text-[16px] font-medium capitalize text-gray-900'>{chatTitle(chat)}</span>
+												<span className={`shrink-0 text-xs ${unread && !settings.muted ? 'font-semibold text-[#641368]' : 'text-gray-500'}`}>{formatListTime(last?.createdAt || chat.lastActivityAt)}</span>
+											</div>
+											<div className='mt-0.5 flex items-center justify-between gap-2'>
+												<span className='flex min-w-0 items-center gap-1 truncate text-sm text-gray-500'>
+													{typing[chat._id] ? (
+														<TypingText />
+													) : (
+														<>
+															{mine && last && <CheckCheck size={16} className={`shrink-0 ${last.status === 'read' ? 'text-purple-500' : 'text-gray-400'}`} />}
+															<span className={`truncate ${unread ? 'font-medium text-gray-800' : ''}`}>
+																{showSender && `${personName(chat, last.senderId, user?._id ?? '')}: `}
+																{last ? previewOf(last.content, last.hasAttachments, last.deleted) : 'No messages yet'}
+															</span>
+														</>
+													)}
+												</span>
+												<span className='flex shrink-0 items-center gap-1 text-gray-400'>
+													{settings.muted && <BellOff size={14} aria-label='Muted' />}
+													{settings.pinned && <Pin size={14} aria-label='Pinned' />}
+													<UnreadBadge count={unread} muted={settings.muted} />
+												</span>
+											</div>
+										</div>
+									</button>
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<button type='button' aria-label={`Options for ${chatTitle(chat)}`} className='mr-1 shrink-0 rounded-full p-1.5 text-gray-500 hover:bg-gray-200 md:opacity-0 md:focus:opacity-100 md:group-hover:opacity-100'>
+												<MoreVertical size={16} />
+											</button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent align='end' className='w-44 rounded-xl p-1.5'>
+											<DropdownMenuItem onSelect={() => changeSettings(chat, { pinned: !settings.pinned })} className='gap-2 rounded-lg'>
+												{settings.pinned ? <PinOff size={16} /> : <Pin size={16} />} {settings.pinned ? 'Unpin' : 'Pin'}
+											</DropdownMenuItem>
+											<DropdownMenuItem onSelect={() => changeSettings(chat, { muted: !settings.muted })} className='gap-2 rounded-lg'>
+												{settings.muted ? <Volume2 size={16} /> : <BellOff size={16} />} {settings.muted ? 'Unmute' : 'Mute'}
+											</DropdownMenuItem>
+											<DropdownMenuItem onSelect={() => changeSettings(chat, { archived: !settings.archived })} className='gap-2 rounded-lg'>
+												{settings.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />} {settings.archived ? 'Unarchive' : 'Archive'}
+											</DropdownMenuItem>
+										</DropdownMenuContent>
+									</DropdownMenu>
+								</div>
 							);
 					  })}
 
 				{!loading && shown.length === 0 && (
 					<div className='px-6 py-16 text-center'>
-						<p className='text-sm text-gray-500'>{q || filter === 'unread' ? 'No chats match' : 'No chats here yet'}</p>
+						<p className='text-sm text-gray-500'>{q || filter !== 'all' ? (filter === 'archived' ? 'No archived chats' : 'No chats match') : 'No chats here yet'}</p>
 						{!q && filter === 'all' && (
 							<button type='button' onClick={onNewChat} className='mt-4 rounded-full bg-[#641368] px-5 py-2 text-sm font-semibold text-white hover:bg-[#7a1a7e]'>
 								Start a chat

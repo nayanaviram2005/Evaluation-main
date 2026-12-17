@@ -1,4 +1,6 @@
-# Optional: a local MongoDB, if you do not have one installed.   docker compose up -d
+# Default:      docker compose up -d                       a local MongoDB only (run the app with npm run dev)
+# Scale demo:   docker compose --profile scale up --build   MongoDB + Redis + two API instances behind nginx on http://localhost:8080
+#               then run the web app against it:  VITE_PROXY_TARGET=http://localhost:8080 npm run dev -w client      (see docs/SCALING.md)
 services:
   mongo:
     image: mongo:7
@@ -6,5 +8,38 @@ services:
       - "27017:27017"
     volumes:
       - mongo-data:/data/db
+
+  redis:
+    image: redis:7-alpine
+    profiles: [scale]
+    ports:
+      - "6379:6379"
+
+  api1: &api
+    build: ./server
+    profiles: [scale]
+    depends_on: [mongo, redis]
+    environment:
+      MONGO_URI: mongodb://mongo:27017/vedaz-chat
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:5173,http://localhost:8080}
+      NODE_ENV: development
+    volumes:
+      - uploads:/app/uploads # both instances must see the same files
+
+  api2:
+    <<: *api
+
+  proxy:
+    image: nginx:alpine
+    profiles: [scale]
+    depends_on: [api1, api2]
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
 volumes:
   mongo-data:
+  uploads:

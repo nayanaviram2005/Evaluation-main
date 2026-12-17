@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { SERVER_URL } from '~/lib/api';
+import { outbox } from '~/utils/outbox';
 import { useAuth } from './AuthContext';
 
 interface SocketValue {
@@ -36,8 +37,10 @@ export const SocketProvider = ({ children }: { children: ReactNode }) => {
 				return next;
 			});
 		});
+		const detachOutbox = outbox.attach(s, user._id);
 		setSocket(s);
 		return () => {
+			detachOutbox();
 			s.removeAllListeners();
 			s.close();
 			setSocket(null);

@@ -32,8 +32,10 @@ interface MessageBubbleProps {
 	myId: string;
 	showTail: boolean;
 	actions: BubbleActions;
-	/** name of the other person, for "You" / name on quotes */
-	partnerName: string;
+	/** name of a person in this chat, for quotes ("You" for myself) */
+	nameOf: (userId: string) => string;
+	/** group chats: show who wrote it, above the text */
+	senderName?: string;
 	/** search text to highlight, and whether this is the match being looked at */
 	highlight?: string;
 	current?: boolean;
@@ -58,7 +60,7 @@ const Tail = ({ mine }: { mine: boolean }) =>
 	);
 
 /** One message: quote, files, text, reactions, time and ticks, and the menu with everything you can do to it */
-export const MessageBubble = ({ msg, mine, myId, showTail, actions, partnerName, highlight, current, flash, readOnly }: MessageBubbleProps) => {
+export const MessageBubble = ({ msg, mine, myId, showTail, actions, nameOf, senderName, highlight, current, flash, readOnly }: MessageBubbleProps) => {
 	const [picker, setPicker] = useState(false);
 	const age = Date.now() - new Date(msg.createdAt).getTime();
 	const sending = msg.status === 'sending' || msg.status === 'failed';
@@ -113,9 +115,11 @@ export const MessageBubble = ({ msg, mine, myId, showTail, actions, partnerName,
 							<DropdownMenuItem onSelect={() => actions.onReply(msg)} className='gap-2 rounded-lg'>
 								<CornerUpLeft size={16} /> Reply
 							</DropdownMenuItem>
-							<DropdownMenuItem onSelect={() => actions.onForward(msg)} className='gap-2 rounded-lg'>
-								<Forward size={16} /> Forward
-							</DropdownMenuItem>
+							{!msg.encrypted && (
+								<DropdownMenuItem onSelect={() => actions.onForward(msg)} className='gap-2 rounded-lg'>
+									<Forward size={16} /> Forward
+								</DropdownMenuItem>
+							)}
 							<DropdownMenuItem onSelect={() => actions.onStar(msg, !msg.starred)} className='gap-2 rounded-lg'>
 								<Star size={16} className={msg.starred ? 'fill-yellow-400 text-yellow-500' : ''} /> {msg.starred ? 'Unstar' : 'Star'}
 							</DropdownMenuItem>
@@ -155,6 +159,7 @@ export const MessageBubble = ({ msg, mine, myId, showTail, actions, partnerName,
 					</p>
 				) : (
 					<>
+						{senderName && <p className='mb-0.5 text-xs font-semibold text-purple-700'>{senderName}</p>}
 						{msg.forwarded && (
 							<p className='mb-1 flex items-center gap-1 text-xs italic text-gray-500'>
 								<Forward size={12} /> Forwarded
@@ -167,7 +172,7 @@ export const MessageBubble = ({ msg, mine, myId, showTail, actions, partnerName,
 								className={`mb-2 block w-full rounded-lg border-l-4 border-purple-500 px-2.5 py-1.5 text-left text-xs ${mine ? 'bg-white/60' : 'bg-gray-100'}`}
 								aria-label='Go to the original message'
 							>
-								<span className='block font-semibold text-purple-700'>{msg.replyTo.sender === myId ? 'You' : partnerName}</span>
+								<span className='block font-semibold text-purple-700'>{nameOf(msg.replyTo.sender)}</span>
 								{msg.replyTo.deleted ? (
 									<span className='italic text-gray-500'>Message deleted</span>
 								) : (

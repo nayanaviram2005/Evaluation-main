@@ -6,11 +6,11 @@ const createApp = require('../src/app');
 const setupSocket = require('../src/socket');
 
 // Boots the whole server on a throw-away in-memory MongoDB and a random port
-const startTestServer = async () => {
+const startTestServer = async ({ limits } = {}) => {
 	const mongod = await MongoMemoryServer.create();
 	await mongoose.connect(mongod.getUri());
 	const server = http.createServer(createApp());
-	const io = setupSocket(server);
+	const io = setupSocket(server, { limits });
 	await new Promise((r) => server.listen(0, r));
 	const url = `http://localhost:${server.address().port}`;
 

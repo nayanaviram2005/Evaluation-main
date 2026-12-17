@@ -14,15 +14,16 @@
 - **Socket.IO** carries everything live: new messages, ticks, typing, who is online.
 - A person has one socket **room**, `user:<id>`. Every open app of that person (phone and laptop) joins it, so an event sent
   to the room reaches all of them. `server/src/socket/realtime.js` is the only place that knows about rooms.
-  (One server process only. Scaling out needs the Redis adapter: see assignment D2.)
+  (Several server processes: set `REDIS_URL`, see [SCALING.md](SCALING.md).)
 
 ## Data model
 
 | Model | Fields |
 | --- | --- |
-| User | name, email, passwordHash, avatarUrl, about, lastSeenAt |
-| Chat | participants[2], pairKey (unique "idA:idB", so a pair has one chat), lastActivityAt |
-| Message | chat, sender, content (max 4000), attachments[], type (`text`), status (`sent` / `delivered` / `read`) |
+| User | name, email, passwordHash, avatarUrl, about, lastSeenAt, publicKeys[] (E2EE history), keyBackup (opaque, owner only) |
+| Chat | participants, pairKey (unique; `idA:idB` for a direct chat, `group:<id>` for a group), lastActivityAt, `isGroup`, `name`, `admins`, `createdBy`, `encrypted` |
+| ChatSetting | user, chat, pinned, muted, archived (personal; unique per user and chat) |
+| Message | chat, sender, content (max 4000 text, 12000 ciphertext), attachments[], type (`text` / `system`), status, `deliveredTo` / `readBy` (groups), `replyTo`, `reactions[]`, `editedAt`, `deletedAt`, `deletedFor[]`, `starredBy[]`, `forwarded`, `encrypted` |
 
 ## Sending a message
 
@@ -95,3 +96,28 @@ All routes except register/login need `Authorization: Bearer <token>`. Sockets s
 - New message kinds: `Message.type` enum, `messageDto.js`, `MessageBubble.tsx`.
 - Anything that changes a message after sending (edit, delete, react): a new socket event to the other person, plus REST/socket handler that checks the sender and the chat.
 - The inbox preview: `listChats` in `chat.controller.js` and `applyMessage` in `useChatInbox.ts`.
+
+## Added in the extended version
+
+All of this is documented where it lives; this is the map.
+
+**Messages** (`services/messageService.js`, `services/messageActions.js`, `utils/messageDto.js`)
+- Paging with `before`, `after` and `around` (jump to a message); the client list is always one contiguous run. Unseen-count button when scrolled up.
+- Reply (`replyTo`, checked to be in the same chat), edit (sender, 15 min, `editedAt`), delete for me / for everyone (sender, 1 h; files are removed only when no other message uses them), one reaction per user (atomic pipeline update), star (personal), forward (up to 5 chats), search in a chat, starred list.
+- The DTO is made per viewer: `starred` is personal and a message deleted for everyone loses its content.
+- Live events added: `messageUpdated`, `messageRemoved`, `userUpdated`, `chatUpdated`, `chatRemoved`, `chatSettings`, `rateLimited`. `isOnline` carries `lastSeenAt`.
+
+**Groups** (`models/chat.model.js`, `controllers/group.controller.js`, `utils/chatAccess.js`)
+- Up to 50 people, admins, rename, add / remove / leave (the last admin's role passes on). Every change is a `system` message (never unread) and a `chatUpdated` to each member.
+- Ticks: a group message is `delivered` / `read` only when **all** other members are (`deliveredTo` / `readBy`).
+- Per-user chat settings (pin, mute, archive) live in `ChatSetting`, so one person's choice does not affect another.
+
+**Reliability on the client** (`utils/outbox.ts`): text messages go into a localStorage outbox and are sent in order whenever the socket is connected. Offline is "sending", not "failed". Only a server refusal is "failed". Notifications and the tab title: `hooks/useNotifications.ts`.
+
+**Voice notes**: waveform from the decoded audio, click to seek, the playback position is remembered per note. On touch screens, hold the mic to record, release to send, slide left to cancel; a short tap keeps the tap-to-record mode.
+
+**Limits** (`utils/rateLimiter.js`): per-user token buckets for `newMessage` and `typing`, a duplicate-text spam guard and a cool-down. A refused send is acked `{ ok: false, code, error, retryAfterMs? }` (`RATE_LIMITED`, `SPAM_DUPLICATE`, `COOLDOWN`) before any database work, and the outbox waits and retries on `RATE_LIMITED`.
+
+**Scaling**: [SCALING.md](SCALING.md). **Encryption**: [ENCRYPTION.md](ENCRYPTION.md).
+
+New REST routes: `GET /messages/starred`, `GET /messages/search/:chatId`, `PATCH|DELETE /messages/:chatId/:messageId`, `PUT .../reaction`, `PUT .../star`, `POST .../forward`, `PATCH /users/me`, `POST /chats/groups`, `PATCH /chats/:chatId`, `POST /chats/:chatId/members`, `DELETE /chats/:chatId/members/:userId`, `PUT /chats/:chatId/admins/:userId`, `PUT /chats/:chatId/settings`, `PUT /chats/:chatId/encryption`, `GET|PUT /users/me/keys`, `GET /users/:id/keys/:fingerprint?`.

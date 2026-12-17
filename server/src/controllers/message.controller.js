@@ -5,6 +5,7 @@ const { requireChatFor } = require('../utils/chatAccess');
 const { kindOfMime } = require('../middleware/upload');
 const { createMessage, advanceStatus, toDtos, toDto } = require('../services/messageService');
 const actions = require('../services/messageActions');
+const { ENVELOPE_MAX } = require('../utils/e2ee');
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
@@ -72,7 +73,8 @@ const searchMessages = asyncHandler(async (req, res) => {
 	if (q.length > MAX_QUERY) throw new HttpError(400, `Search text is too long (max ${MAX_QUERY} characters)`);
 	const limit = Math.min(limitOf(req.query.limit), 50);
 
-	const filter = { chat: chat._id, deletedAt: null, deletedFor: { $ne: req.user._id }, content: { $regex: escapeRegex(q), $options: 'i' } };
+	// encrypted messages are ciphertext here: the server cannot search them (the app searches what it has decrypted)
+	const filter = { chat: chat._id, deletedAt: null, encrypted: { $ne: true }, deletedFor: { $ne: req.user._id }, content: { $regex: escapeRegex(q), $options: 'i' } };
 	if (req.query.before) Object.assign(filter, olderThan(await cursorMessage(chat, req.query.before, 'before')));
 	const rows = await Message.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
 	res.json({ success: true, results: await toDtos(rows.slice(0, limit), req.user._id), hasMore: rows.length > limit });
@@ -114,9 +116,10 @@ const sendAttachments = asyncHandler(async (req, res) => {
 		chat,
 		senderId: req.user._id,
 		id: req.body.id,
-		content: String(req.body.content || '').trim().slice(0, 4000),
+		content: String(req.body.content || '').trim().slice(0, req.body.encrypted === 'true' ? ENVELOPE_MAX : 4000),
 		attachments,
 		replyTo: req.body.replyTo || null,
+		encrypted: req.body.encrypted === 'true',
 	});
 	res.status(201).json({ success: true, message: dto });
 });

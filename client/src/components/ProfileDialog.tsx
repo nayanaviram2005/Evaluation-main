@@ -1,6 +1,7 @@
-import { Camera, Trash2 } from 'lucide-react';
+import { Camera, ShieldCheck, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { EncryptionDialog } from '~/components/EncryptionDialog';
 import { Button } from '~/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '~/components/ui/dialog';
 import { useAuth } from '~/context/AuthContext';
@@ -16,6 +17,7 @@ export const ProfileDialog = ({ onClose }: { onClose: () => void }) => {
 	const [avatar, setAvatar] = useState<File | null>(null);
 	const [removeAvatar, setRemoveAvatar] = useState(false);
 	const [saving, setSaving] = useState(false);
+	const [showKeys, setShowKeys] = useState(false);
 	const fileRef = useRef<HTMLInputElement>(null);
 	const [preview, setPreview] = useState<string | null>(null);
 	useEffect(() => {
@@ -93,6 +95,9 @@ export const ProfileDialog = ({ onClose }: { onClose: () => void }) => {
 						<textarea value={about} onChange={(e) => setAbout(e.target.value)} maxLength={140} rows={2} className='mt-1 w-full resize-none rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-purple-300' />
 						<span className='block text-right text-xs text-gray-400'>{about.length}/140</span>
 					</label>
+					<button type='button' onClick={() => setShowKeys(true)} className='flex items-center gap-1.5 text-sm text-[#641368] underline'>
+						<ShieldCheck size={16} /> Encryption key &amp; backup
+					</button>
 					<div className='flex justify-end gap-2'>
 						<Button type='button' variant='ghost' onClick={onClose}>
 							Cancel
@@ -103,6 +108,7 @@ export const ProfileDialog = ({ onClose }: { onClose: () => void }) => {
 					</div>
 				</form>
 			</DialogContent>
+			{showKeys && <EncryptionDialog onClose={() => setShowKeys(false)} />}
 		</Dialog>
 	);
 };

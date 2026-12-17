@@ -12,7 +12,9 @@ const toReplyPreview = (original) => {
 	return {
 		_id: String(o._id),
 		sender: String(o.sender?._id || o.sender),
-		content: deleted ? '' : (o.content || '').slice(0, PREVIEW_LENGTH),
+		// a ciphertext cut short could not be decrypted, so an encrypted original is sent whole and the app decrypts it
+		content: deleted ? '' : o.encrypted ? o.content || '' : (o.content || '').slice(0, PREVIEW_LENGTH),
+		encrypted: !deleted && !!o.encrypted,
 		attachmentKind: deleted ? null : o.attachments?.[0]?.kind || null,
 		deleted,
 	};
@@ -29,6 +31,7 @@ const toMessageDto = (m, viewerId, replyOriginal = null) => {
 		content: deleted ? '' : o.content || '',
 		attachments: deleted ? [] : o.attachments || [],
 		type: o.type || 'text',
+		encrypted: !!o.encrypted,
 		status: o.status,
 		createdAt: o.createdAt,
 		deleted,

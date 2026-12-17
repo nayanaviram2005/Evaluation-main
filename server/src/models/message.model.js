@@ -19,12 +19,17 @@ const messageSchema = new Schema(
 	{
 		chat: { type: Schema.Types.ObjectId, ref: 'Chat', required: true },
 		sender: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-		content: { type: String, trim: true, maxlength: 4000, default: '' },
+		content: { type: String, trim: true, maxlength: 12000, default: '' }, // 4000 characters of text; a ciphertext is longer
 		attachments: { type: [attachmentSchema], default: [] },
-		// Extension point: new kinds of message (system notice, ...) get a new type
-		type: { type: String, enum: ['text'], default: 'text' },
-		// sent -> delivered (receiver's app has it) -> read (receiver opened the chat)
+		// `system`: a notice in a group ("Ann added Bob"). New kinds of message get a new type.
+			// true: content is ciphertext ("e2ee:v1:...") that only the two people's apps can read
+		encrypted: { type: Boolean, default: false },
+		type: { type: String, enum: ['text', 'system'], default: 'text' },
+		// sent -> delivered (receiver's app has it) -> read (receiver opened the chat).
+		// In a group `status` is derived from the two lists below: it moves on only when EVERYONE has delivered / read it.
 		status: { type: String, enum: ['sent', 'delivered', 'read'], default: 'sent' },
+		deliveredTo: { type: [Schema.Types.ObjectId], default: undefined },
+		readBy: { type: [Schema.Types.ObjectId], default: undefined },
 		// Reply: the message this one answers (always in the same chat, checked in createMessage)
 		replyTo: { type: Schema.Types.ObjectId, ref: 'Message', default: null },
 		reactions: { type: [reactionSchema], default: [] },

@@ -22,8 +22,79 @@ const formatTime = (seconds: number) => {
 	return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 };
 
+const BARS = 36;
+const FLAT_PEAKS = Array.from({ length: BARS }, () => 0.25);
+const peakCache = new Map<string, number[]>();
+
+/** Where the listener stopped, per voice note, so reopening the chat resumes from there. */
+const positionKey = (url: string) => `vedaz:audio-position:${url}`;
+const readPosition = (url: string) => {
+	try {
+		const value = Number(localStorage.getItem(positionKey(url)));
+		return Number.isFinite(value) && value > 0 ? value : 0;
+	} catch {
+		return 0;
+	}
+};
+const writePosition = (url: string, seconds: number) => {
+	try {
+		if (seconds > 0.5) localStorage.setItem(positionKey(url), String(seconds));
+		else localStorage.removeItem(positionKey(url));
+	} catch {
+		/* storage can be full or blocked; resuming is only a nicety */
+	}
+};
+
+/** Decode the clip once and reduce it to BARS loudness values (0..1). Falls back to flat bars if decoding fails. */
+const usePeaks = (url: string) => {
+	const [peaks, setPeaks] = useState<number[]>(() => peakCache.get(url) ?? FLAT_PEAKS);
+
+	useEffect(() => {
+		const cached = peakCache.get(url);
+		if (cached) {
+			setPeaks(cached);
+			return;
+		}
+		let cancelled = false;
+		const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+		if (!Ctx) return;
+		const run = async () => {
+			const context = new Ctx();
+			try {
+				const response = await fetch(url);
+				const data = await response.arrayBuffer();
+				const buffer = await context.decodeAudioData(data);
+				const channel = buffer.getChannelData(0);
+				const size = Math.max(1, Math.floor(channel.length / BARS));
+				const values: number[] = [];
+				for (let i = 0; i < BARS; i++) {
+					let sum = 0;
+					for (let j = i * size; j < Math.min(channel.length, (i + 1) * size); j++) sum += Math.abs(channel[j]);
+					values.push(sum / size);
+				}
+				const max = Math.max(...values, 1e-6);
+				const normalised = values.map((v) => Math.max(0.12, v / max));
+				peakCache.set(url, normalised);
+				if (!cancelled) setPeaks(normalised);
+			} catch {
+				/* keep the flat bars */
+			} finally {
+				context.close().catch(() => undefined);
+			}
+		};
+		void run();
+		return () => {
+			cancelled = true;
+		};
+	}, [url]);
+
+	return peaks;
+};
+
 const AudioPlayer = ({ url }: { url: string }) => {
 	const ref = useRef<HTMLAudioElement>(null);
+	const peaks = usePeaks(url);
+	const lastSavedRef = useRef(0);
 	const fixingRef = useRef(false);
 	const [playing, setPlaying] = useState(false);
 	const [current, setCurrent] = useState(0);
@@ -38,10 +109,15 @@ const AudioPlayer = ({ url }: { url: string }) => {
 				setDuration(audio.duration);
 				if (fixingRef.current) {
 					fixingRef.current = false;
-					audio.currentTime = 0;
-					setCurrent(0);
+					restore(audio);
 				}
 			}
+		};
+		const restore = (el: HTMLAudioElement) => {
+			const saved = readPosition(url);
+			const target = saved > 0 && saved < (el.duration || Infinity) - 0.5 ? saved : 0;
+			el.currentTime = target;
+			setCurrent(target);
 		};
 		const onMeta = () => {
 			if (audio.duration === Infinity || Number.isNaN(audio.duration)) {
@@ -49,17 +125,28 @@ const AudioPlayer = ({ url }: { url: string }) => {
 				audio.currentTime = 1e101;
 			} else {
 				readDuration();
+				restore(audio);
 			}
 		};
 		const onTime = () => {
 			readDuration();
-			if (!fixingRef.current) setCurrent(audio.currentTime);
+			if (fixingRef.current) return;
+			setCurrent(audio.currentTime);
+			if (Math.abs(audio.currentTime - lastSavedRef.current) >= 1) {
+				lastSavedRef.current = audio.currentTime;
+				writePosition(url, audio.currentTime);
+			}
 		};
 		const onPlay = () => setPlaying(true);
-		const onPause = () => setPlaying(false);
+		const onPause = () => {
+			setPlaying(false);
+			if (!fixingRef.current && !audio.ended) writePosition(url, audio.currentTime);
+		};
 		const onEnded = () => {
 			setPlaying(false);
 			setCurrent(0);
+			lastSavedRef.current = 0;
+			writePosition(url, 0);
 		};
 		audio.addEventListener('loadedmetadata', onMeta);
 		audio.addEventListener('durationchange', readDuration);
@@ -112,16 +199,31 @@ const AudioPlayer = ({ url }: { url: string }) => {
 			>
 				{playing ? <Pause size={14} /> : <Play size={14} className='ml-0.5' />}
 			</button>
-			<input
-				type='range'
-				min={0}
-				max={duration || 0}
-				step={0.1}
-				value={Math.min(current, duration || 0)}
-				onChange={(e) => seek(Number(e.target.value))}
+			<div
+				role='slider'
+				tabIndex={0}
 				aria-label='Seek'
-				className='h-1 min-w-0 flex-1 cursor-pointer accent-[#641368]'
-			/>
+				aria-valuemin={0}
+				aria-valuemax={Math.round(duration)}
+				aria-valuenow={Math.round(current)}
+				onClick={(e) => {
+					const box = e.currentTarget.getBoundingClientRect();
+					seek(Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)) * duration);
+				}}
+				onKeyDown={(e) => {
+					if (e.key === 'ArrowRight') seek(Math.min(duration, current + 5));
+					if (e.key === 'ArrowLeft') seek(Math.max(0, current - 5));
+				}}
+				className='flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-[2px]'
+			>
+				{peaks.map((peak, i) => (
+					<span
+						key={i}
+						className={`w-full min-w-[2px] rounded-full ${duration && (i + 0.5) / peaks.length <= current / duration ? 'bg-[#641368]' : 'bg-gray-300'}`}
+						style={{ height: `${Math.round(peak * 100)}%` }}
+					/>
+				))}
+			</div>
 			<span className='flex-shrink-0 text-[11px] tabular-nums text-gray-600'>
 				{formatTime(playing || current > 0 ? current : duration)}
 			</span>

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, getToken, setToken } from '~/lib/api';
+import { e2ee } from '~/crypto/service';
 import type { User } from '~/types';
 
 interface AuthValue {
@@ -33,6 +34,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 		setTokenState(null);
 		setUser(null);
 		queryClient.clear();
+		e2ee.reset(); // the decrypted texts and the other people's keys do not stay in memory after logout
 	}, [queryClient]);
 
 	const updateUser = useCallback((changes: Partial<User>) => setUser((prev) => (prev ? { ...prev, ...changes } : prev)), []);

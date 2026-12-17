@@ -1,4 +1,4 @@
-import { ArrowDown, CornerUpLeft, Loader2, LoaderCircle, Pencil, Search, Smile, X } from 'lucide-react';
+import { ArrowDown, CornerUpLeft, Info, Loader2, LoaderCircle, Lock, Pencil, Search, ShieldCheck, Smile, WifiOff, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MdArrowBack, MdAttachFile, MdDelete, MdFileCopy, MdImage, MdMic, MdPause, MdSend, MdVideocam } from 'react-icons/md';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -11,7 +11,9 @@ import { ChatComposer, composerActionClass, composerIconClass } from '~/componen
 import { ChatSearchBar } from '~/components/ChatSearchBar';
 import { ConfirmDialog } from '~/components/ConfirmDialog';
 import { EmojiPicker } from '~/components/EmojiPicker';
+import { EncryptionDialog } from '~/components/EncryptionDialog';
 import { ForwardDialog } from '~/components/ForwardDialog';
+import { GroupInfoDialog } from '~/components/GroupInfoDialog';
 import { ImagePreviewDialog } from '~/components/ImagePreviewDialog';
 import { MessageBubble, type BubbleActions } from '~/components/MessageBubble';
 import RenderAttachment from '~/components/RenderAttachment';
@@ -20,6 +22,7 @@ import { useSocket } from '~/context/SocketContext';
 import { useConversation } from '~/hooks/useConversation';
 import { fileUrl } from '~/lib/api';
 import type { ChatSummary, Message } from '~/types';
+import { chatAvatar, chatTitle, personName } from '~/utils/chats';
 import { formatLastSeen } from '~/utils/format';
 
 const MAX_STAGED = 5;
@@ -29,7 +32,7 @@ const personPic = '/assets/person.jpg';
 export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const navigate = useNavigate();
 	const { user } = useAuth();
-	const { onlineUsers, lastSeen } = useSocket();
+	const { onlineUsers, lastSeen, connected } = useSocket();
 	const [searchParams, setSearchParams] = useSearchParams();
 	const {
 		messages,
@@ -37,6 +40,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		loading,
 		error,
 		partnerTyping,
+		typingFrom,
 		hasMore,
 		hasNewer,
 		loadingOlder,
@@ -52,7 +56,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		deleteMessage,
 		react,
 		star,
-	} = useConversation(chat._id);
+	} = useConversation(chat._id, chat);
 	const bottomRef = useRef<HTMLDivElement>(null);
 	const stickToBottom = useRef(true);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
@@ -61,8 +65,16 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const videoRef = useRef<HTMLInputElement>(null);
 	const [newMessage, setNewMessage] = useState('');
 	const partner = chat.partner;
+	const isGroup = !!chat.isGroup;
+	const myId = user?._id ?? '';
+	const nameOf = (id: string) => personName(chat, id, myId);
 	const online = !!partner && (onlineUsers.has(partner._id) || !!partner.online);
 	const seenAt = partner ? lastSeen[partner._id] ?? partner.lastSeenAt : null;
+	const typingName = isGroup && typingFrom ? nameOf(typingFrom) : partner?.name || 'User';
+	const [showGroupInfo, setShowGroupInfo] = useState(false);
+	const [showEncryption, setShowEncryption] = useState(false);
+	// a group you were removed from has no chat any more; until the list drops it, nobody can write
+	const canWrite = isGroup ? !!chat.members?.some((m) => m._id === myId) : !!partner;
 
 	// What the composer is doing besides writing a new message: answering one, or editing one of mine
 	const [replyTo, setReplyTo] = useState<Message | null>(null);
@@ -173,7 +185,6 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const [recording, setRecording] = useState(false);
 	const [recordingPaused, setRecordingPaused] = useState(false);
 	const [recordingSeconds, setRecordingSeconds] = useState(0);
-	const [mediaRecorder, setMediaRecorder] = useState<MediaRecorder | null>(null);
 	const [audioUrl, setAudioUrl] = useState<string | null>(null);
 	const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
 	const [isOpen, setIsOpen] = useState(false);
@@ -181,6 +192,13 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const recordedChunksRef = useRef<Blob[]>([]);
 	const sendWhenStoppedRef = useRef(false);
 	const mediaStreamRef = useRef<MediaStream | null>(null);
+	// The recorder lives in a ref as well, so a quick release can stop it before React has re-rendered
+	const recorderRef = useRef<MediaRecorder | null>(null);
+	// Press-and-hold on touch: holding is true while the finger is down on the mic button
+	const [holding, setHolding] = useState(false);
+	const [holdCancel, setHoldCancel] = useState(false);
+	const holdRef = useRef<{ x: number; at: number; cancel: boolean; started: Promise<boolean> } | null>(null);
+	const ignoreClickRef = useRef(false);
 	const onOpen = () => setIsOpen(true);
 	const onClose = () => setIsOpen(false);
 
@@ -189,7 +207,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 		mediaStreamRef.current = null;
 	};
 
-	const startRecording = async () => {
+	const startRecording = async (): Promise<boolean> => {
 		try {
 			const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 			mediaStreamRef.current = stream;
@@ -216,17 +234,64 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				setAudioUrl(URL.createObjectURL(blob));
 				onOpen();
 			};
-			setMediaRecorder(recorder);
+			recorderRef.current = recorder;
 			recorder.start();
 			setRecording(true);
 			setRecordingSeconds(0);
 			recordingIntervalRef.current = setInterval(() => setRecordingSeconds((s) => s + 1), 1000);
+			return true;
 		} catch (error) {
 			console.error('Error accessing microphone:', error);
 			releaseMicrophone();
 			setRecording(false);
 			toast.error('Error accessing microphone');
+			return false;
 		}
+	};
+
+	// ---- Hold the mic to record, release to send, slide left to cancel (touch and pen; a mouse keeps click-to-start) ----
+	const CANCEL_DISTANCE = 80;
+	const TAP_MS = 400;
+
+	const onMicPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+		if (e.pointerType === 'mouse' || e.button !== 0) return;
+		ignoreClickRef.current = true;
+		e.currentTarget.setPointerCapture?.(e.pointerId);
+		holdRef.current = { x: e.clientX, at: Date.now(), cancel: false, started: startRecording() };
+		setHolding(true);
+		setHoldCancel(false);
+	};
+
+	const onMicPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+		const hold = holdRef.current;
+		if (!hold) return;
+		hold.cancel = e.clientX - hold.x < -CANCEL_DISTANCE;
+		setHoldCancel(hold.cancel);
+	};
+
+	const endHold = (cancelled: boolean) => {
+		const hold = holdRef.current;
+		if (!hold) return;
+		holdRef.current = null;
+		setHolding(false);
+		setHoldCancel(false);
+		const shortTap = Date.now() - hold.at < TAP_MS;
+		void hold.started.then((ok) => {
+			if (!ok) return;
+			// A quick tap leaves the recording running in the usual tap mode (Send / Discard buttons)
+			if (shortTap && !cancelled && !hold.cancel) return;
+			if (cancelled || hold.cancel) cancelRecording();
+			else stopRecording(true);
+		});
+		// the click the browser fires after a touch must not start a second recording
+		setTimeout(() => {
+			ignoreClickRef.current = false;
+		}, 400);
+	};
+
+	const onMicClick = () => {
+		if (ignoreClickRef.current) return;
+		void startRecording();
 	};
 
 	const startRecordingTimer = () => {
@@ -235,6 +300,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	};
 
 	const togglePauseRecording = () => {
+		const mediaRecorder = recorderRef.current;
 		if (!mediaRecorder) return;
 		if (mediaRecorder.state === 'recording') {
 			mediaRecorder.pause();
@@ -251,6 +317,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const stopRecording = (sendNow = false) => {
 		setRecordingPaused(false);
 		sendWhenStoppedRef.current = sendNow;
+		const mediaRecorder = recorderRef.current;
+		recorderRef.current = null;
 		if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
 		else releaseMicrophone();
 		setRecording(false);
@@ -261,6 +329,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 	const cancelRecording = () => {
 		recordedChunksRef.current = [];
 		sendWhenStoppedRef.current = false;
+		const mediaRecorder = recorderRef.current;
+		recorderRef.current = null;
 		if (mediaRecorder && mediaRecorder.state !== 'inactive') {
 			mediaRecorder.onstop = () => releaseMicrophone();
 			mediaRecorder.stop();
@@ -409,22 +479,44 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					<div className='flex min-w-0 flex-1 items-center gap-3 text-left'>
 						<img
 							className='h-10 w-10 flex-shrink-0 rounded-full object-cover'
-							src={partner?.avatarUrl ? fileUrl(partner.avatarUrl) : personPic}
+							src={chatAvatar(chat) ? fileUrl(chatAvatar(chat)!) : personPic}
 							onError={(e) => {
 								e.currentTarget.src = personPic;
 							}}
 							alt='profile'
 						/>
 						<div className='flex min-w-0 flex-1 flex-col'>
-							<span className='truncate font-semibold text-gray-900'>{partner?.name || 'Deleted user'}</span>
-							<span className='h-4 truncate text-xs text-gray-500'>{partnerTyping ? <span className='font-medium text-green-600'>typing…</span> : online ? 'Online' : formatLastSeen(seenAt)}</span>
+							<span className='flex items-center gap-1 truncate font-semibold text-gray-900'>
+								{chatTitle(chat)}
+								{chat.encrypted && <Lock size={13} className='flex-shrink-0 text-[#641368]' aria-label='End-to-end encrypted' />}
+							</span>
+							<span className='h-4 truncate text-xs text-gray-500'>{partnerTyping ? (
+									<span className='font-medium text-green-600'>{isGroup ? `${typingName} is typing…` : 'typing…'}</span>
+								) : isGroup ? (
+									<span>{chat.members?.map((m) => (m._id === myId ? 'You' : m.name)).join(', ')}</span>
+								) : online ? (
+									'Online'
+								) : (
+									formatLastSeen(seenAt)
+								)}</span>
 						</div>
 					</div>
 				</div>
+				{isGroup && (
+					<Button variant='ghost' size='icon' className='text-gray-600' aria-label='Group info' title='Group info' onClick={() => setShowGroupInfo(true)}>
+						<Info size={20} />
+					</Button>
+				)}
+				{!isGroup && (
+					<Button variant='ghost' size='icon' className={chat.encrypted ? 'text-[#641368]' : 'text-gray-600'} aria-label='Encryption' title={chat.encrypted ? 'End-to-end encrypted' : 'Encryption'} onClick={() => setShowEncryption(true)}>
+						<ShieldCheck size={20} />
+					</Button>
+				)}
 				<Button variant='ghost' size='icon' className='text-gray-600' aria-label='Search in this chat' title='Search in this chat' onClick={() => setSearchOpen((v) => !v)}>
 					<Search size={20} />
 				</Button>
 			</div>
+			{searchOpen && chat.encrypted && <p className='bg-amber-50 px-4 py-1 text-xs text-amber-800'>Encrypted messages can’t be searched by the server. Search finds only messages from before encryption was turned on.</p>}
 			{searchOpen && (
 				<ChatSearchBar
 					chatId={chat._id}
@@ -479,7 +571,14 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						{messages.map((msg, msgIndex, list) => {
 							const isUserMessage = msg.sender === user?._id;
 							const prevMsg = msgIndex > 0 ? list[msgIndex - 1] : null;
-							const continuesGroup = !!prevMsg && (prevMsg.sender === user?._id) === isUserMessage;
+							// in a group, bubbles of different people are different "runs"
+							const continuesGroup = !!prevMsg && prevMsg.type !== 'system' && (isGroup ? prevMsg.sender === msg.sender : (prevMsg.sender === user?._id) === isUserMessage);
+							if (msg.type === 'system')
+								return (
+									<div key={msg._id} id={`msg-${msg._id}`} className='flex justify-center'>
+										<p className='max-w-[90%] rounded-full bg-white px-3 py-1 text-center text-xs text-gray-500 shadow-sm'>{msg.content}</p>
+									</div>
+								);
 							return (
 								<MessageBubble
 									key={msg._id}
@@ -488,7 +587,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 									myId={user?._id ?? ''}
 									showTail={!continuesGroup}
 									actions={actions}
-									partnerName={partner?.name || 'Them'}
+									nameOf={nameOf}
+									senderName={isGroup && !isUserMessage && !continuesGroup ? nameOf(msg.sender) : undefined}
 									highlight={search.query}
 									current={search.currentId === msg._id}
 									flash={flashId === msg._id}
@@ -527,12 +627,18 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 			)}
 			</div>
 
+			{!connected && (
+				<p className='flex items-center justify-center gap-2 bg-amber-50 px-3 py-1.5 text-xs text-amber-800' role='status'>
+					<WifiOff size={14} /> You are offline. Messages you write are kept and sent when the connection is back.
+				</p>
+			)}
+
 			{/* Typing indicator bar, just above the input */}
 			{partnerTyping && (
 				<div className='bg-transparent px-3 py-1.5 sm:px-4'>
 					<div className='flex w-full items-center justify-start'>
 						<div className='flex items-center gap-2 rounded-full border border-purple-200 bg-white/90 px-3.5 py-1.5 shadow-sm backdrop-blur-sm'>
-							<span className='text-xs font-medium text-purple-700'>{partner?.name || 'User'} is typing</span>
+							<span className='text-xs font-medium text-purple-700'>{typingName} is typing</span>
 							<div className='flex items-center gap-1'>
 								<span className='h-1.5 w-1.5 animate-bounce rounded-full bg-purple-600' style={{ animationDelay: '0ms' }} />
 								<span className='h-1.5 w-1.5 animate-bounce rounded-full bg-purple-600' style={{ animationDelay: '150ms' }} />
@@ -552,7 +658,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					<div className='mb-2 flex items-center gap-2 rounded-xl border-l-4 border-purple-500 bg-purple-50 px-3 py-2 text-sm'>
 						{editing ? <Pencil size={16} className='shrink-0 text-purple-700' /> : <CornerUpLeft size={16} className='shrink-0 text-purple-700' />}
 						<div className='min-w-0 flex-1'>
-							<p className='text-xs font-semibold text-purple-700'>{editing ? 'Editing message' : `Replying to ${replyTo?.sender === user?._id ? 'yourself' : partner?.name || 'them'}`}</p>
+							<p className='text-xs font-semibold text-purple-700'>{editing ? 'Editing message' : `Replying to ${replyTo?.sender === user?._id ? 'yourself' : nameOf(replyTo?.sender ?? '')}`}</p>
 							<p className='truncate text-gray-600'>{editing ? editing.content : replyTo?.content || (replyTo?.attachments?.length ? '📎 Attachment' : '')}</p>
 						</div>
 						<button type='button' aria-label={editing ? 'Cancel editing' : 'Cancel reply'} onClick={() => (editing ? cancelEdit() : setReplyTo(null))} className='rounded-full p-1 text-gray-500 hover:bg-purple-100'>
@@ -584,7 +690,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 				<ChatComposer
 					textareaRef={messageInputRef}
 					placeholder='Type a message'
-					disabled={!partner}
+					disabled={!canWrite}
 					value={newMessage}
 					onChange={(e) => {
 						setNewMessage(e.target.value);
@@ -624,7 +730,14 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 									</DropdownMenuItem>
 								</DropdownMenuContent>
 							</DropdownMenu>
-							{recording && (
+							{recording && holding && (
+								<span className={`ml-1 flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold tabular-nums ${holdCancel ? 'bg-red-600 text-white' : 'bg-red-50 text-red-600'}`}>
+									<span className='h-1.5 w-1.5 animate-pulse rounded-full bg-red-500' />
+									{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')}
+									<span className='font-normal'>{holdCancel ? 'Release to cancel' : '\u2039 Slide to cancel'}</span>
+								</span>
+							)}
+							{recording && !holding && (
 								<>
 									<Button variant='ghost' size='icon' type='button' aria-label='Discard recording' title='Discard recording' onClick={cancelRecording} className={`${composerIconClass} text-red-500 hover:text-red-600`}>
 										<MdDelete />
@@ -641,7 +754,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 						</>
 					}
 					action={
-						recording ? (
+						recording && !holding ? (
 							<Button type='button' aria-label='Send voice message' title='Send voice message' onClick={() => stopRecording(true)} className={composerActionClass}>
 								<MdSend className='ml-0.5' />
 							</Button>
@@ -650,7 +763,7 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 								<MdSend className='ml-0.5' />
 							</Button>
 						) : (
-							<Button type='button' aria-label='Record voice message' title='Record voice message' onClick={startRecording} className={`${composerActionClass} sm:bg-transparent sm:text-gray-500 sm:shadow-none sm:hover:bg-gray-100 sm:hover:text-purple-700 sm:[&_svg]:size-[22px]`}>
+							<Button type='button' aria-label='Record voice message' title='Record voice message' onClick={onMicClick} onPointerDown={onMicPointerDown} onPointerMove={onMicPointerMove} onPointerUp={() => endHold(false)} onPointerCancel={() => endHold(true)} onContextMenu={(e) => e.preventDefault()} className={`touch-none select-none ${composerActionClass} sm:bg-transparent sm:text-gray-500 sm:shadow-none sm:hover:bg-gray-100 sm:hover:text-purple-700 sm:[&_svg]:size-[22px]`}>
 								<MdMic />
 							</Button>
 						)
@@ -669,6 +782,8 @@ export const ConversationView = ({ chat }: { chat: ChatSummary }) => {
 					}}
 				/>
 			)}
+			{showEncryption && <EncryptionDialog chat={chat} onClose={() => setShowEncryption(false)} />}
+			{showGroupInfo && <GroupInfoDialog chat={chat} onClose={() => setShowGroupInfo(false)} onLeft={() => navigate('/chats')} />}
 			{forwarding && <ForwardDialog message={forwarding} onClose={() => setForwarding(null)} />}
 			{deleting && (
 				<ConfirmDialog
