@@ -35,3 +35,14 @@ const attachmentUpload = multer({
 }).array('files', MAX_FILES);
 
 module.exports = { attachmentUpload, kindOfMime: (m) => KIND_BY_MIME(m) || 'file', UPLOAD_DIR };
+
+// Profile pictures: one small image (the same safe-type rule as attachments: no SVG, which a browser could run)
+const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const avatarUpload = multer({
+	storage,
+	limits: { fileSize: AVATAR_MAX_BYTES, files: 1 },
+	fileFilter: (_req, file, cb) => (AVATAR_TYPES.includes(file.mimetype) ? cb(null, true) : cb(new HttpError(400, 'Please choose a PNG, JPG, GIF or WebP picture'))),
+}).single('avatar');
+
+module.exports.avatarUpload = avatarUpload;
