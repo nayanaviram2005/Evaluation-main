@@ -1,0 +1,19 @@
+# Render Blueprint: one web service that builds the web app and serves it together with the API and Socket.IO.
+# Create it from the repo (New > Blueprint), then fill in MONGO_URI (a MongoDB Atlas connection string).
+services:
+  - type: web
+    name: vedaz-chat
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start -w server
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGO_URI
+        sync: false # paste your Atlas connection string
+      - key: CLIENT_ORIGIN
+        sync: false # the service's own URL, e.g. https://vedaz-chat.onrender.com

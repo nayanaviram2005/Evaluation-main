@@ -61,6 +61,8 @@ client/src
   utils/         message merging, link detection, date formatting
 ```
 
+More docs: [SCALING.md](docs/SCALING.md) (several server instances with Redis), [ENCRYPTION.md](docs/ENCRYPTION.md) (end-to-end encryption and its threat model), [DEPLOY.md](docs/DEPLOY.md) (running it online).
+
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before you start. It explains how data flows, the socket events,
 and the rules the code depends on (for example, a message status never goes backwards).
 
